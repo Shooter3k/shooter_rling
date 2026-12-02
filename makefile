@@ -58,7 +58,7 @@ yarn.o: yarn.c
 qsort_mt.o: qsort_mt.c
 	cc -fomit-frame-pointer -pthread -O3 $(COPTS) -c qsort_mt.c
 
-rling.o: rling.c
+rling.o: rling.c rling_many.h rling_many_disk.h
 	cc -fomit-frame-pointer -pthread -O3 $(COPTS) $(COMPRESS_INC) -c rling.c
 
 rling: rling.o yarn.o qsort_mt.o
@@ -88,3 +88,7 @@ MANDIR ?= $(PREFIX)/share/man
 install-man:
 	install -d $(DESTDIR)$(MANDIR)/man1
 	install -m 644 man/man1/*.1 $(DESTDIR)$(MANDIR)/man1/
+
+.PHONY: test
+test: rling
+	python -B -m unittest discover -s tests

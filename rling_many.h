@@ -1,0 +1,1571 @@
+#ifndef RLING_MANY_H
+#define RLING_MANY_H
+
+#ifndef _WIN32
+#include <glob.h>
+#include <dirent.h>
+#ifndef __linux__
+#include <utime.h>
+#endif
+#endif
+
+struct ManyFile {
+    char *path;
+    char *temporary;
+    struct stat original;
+    uint64_t start, end;
+    int append_newline;
+    int rewrite;
+    int skipped;    /* compressed: left untouched and reported */
+    uint64_t volume, identity, identity_high;
+    uint64_t age;   /* creation time on Windows, modification time elsewhere */
+    uint64_t lines_in, lines_kept, bytes_out;
+    uint64_t sl_first, sl_end;  /* this file's range of Sortlist (in-memory mode) */
+#ifdef _WIN32
+    FILETIME created, accessed, modified;
+#endif
+
+};
+
+struct ManyFiles {
+    struct ManyFile *files;
+    size_t count, capacity;
+};
+
+/* -v prints a line per file; otherwise phases show a single progress bar. */
+static int ManyVerbose;
+
+/* Compressed inputs cannot be rewritten in place. They are skipped, the rest
+   of the set is processed, and the run exits with status 2. */
+static char **ManySkipped;
+static size_t ManySkippedCount, ManySkippedCap;
+
+static void many_skip(struct ManyFile *file) {
+    fprintf(stderr,"\nError: skipping compressed file (in-place mode requires uncompressed text): \"%s\"\n",
+            file->path);
+    file->skipped = 1;
+}
+
+/* Moves skipped files out of the set, keeping the rest in order. */
+static void many_drop_skipped(struct ManyFiles *set) {
+    size_t i, kept = 0;
+    for (i=0; i<set->count; i++) {
+        if (!set->files[i].skipped) {
+            set->files[kept++] = set->files[i];
+            continue;
+        }
+        if (ManySkippedCount == ManySkippedCap) {
+            size_t cap = ManySkippedCap ? ManySkippedCap*2 : 16;
+            char **larger = realloc(ManySkipped,cap*sizeof(*larger));
+            if (!larger) {
+                fprintf(stderr,"Not enough memory to track skipped files\n");
+                fatal_exit();
+            }
+            ManySkipped = larger;
+            ManySkippedCap = cap;
+        }
+        ManySkipped[ManySkippedCount++] = set->files[i].path;
+    }
+    set->count = kept;
+}
+
+static void many_skip_report(void) {
+    size_t i;
+    if (!ManySkippedCount)
+        return;
+    fprintf(stderr,"  Files skipped (compressed, left unchanged): %s\n",commify(ManySkippedCount));
+    for (i=0; i<ManySkippedCount; i++)
+        fprintf(stderr,"    \"%s\"\n",ManySkipped[i]);
+}
+
+struct ManyProgress {
+    const char *label;
+    size_t files, done;
+    uint64_t bytes, bytes_done;
+    double start, last;
+    int shown;
+};
+
+static double many_now(void) {
+    struct timespec ts;
+    current_utc_time(&ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+/* commify() shares one static buffer, so the bar formats its own numbers. */
+static char *many_num(char *out, uint64_t value) {
+    char digits[32];
+    int len = sprintf(digits,"%"PRIu64,value), i, o = 0;
+    for (i=0; i<len; i++) {
+        if (i && (len-i) % 3 == 0)
+            out[o++] = ',';
+        out[o++] = digits[i];
+    }
+    out[o] = 0;
+    return out;
+}
+
+static char *many_size(char *out, uint64_t bytes) {
+    const char *units[] = {"B","KB","MB","GB","TB","PB"};
+    double value = (double)bytes;
+    int unit = 0;
+    while (value >= 1024 && unit < 5) {
+        value /= 1024;
+        unit++;
+    }
+    sprintf(out,unit ? "%.1f %s" : "%.0f %s",value,units[unit]);
+    return out;
+}
+
+static void many_progress_draw(struct ManyProgress *p, double now) {
+    char done[32], files[32], rate[32], bdone[32], btotal[32], eta[32] = "--:--:--";
+    double elapsed = now - p->start, ffrac, bfrac, frac;
+    int bar = 24, fill, i;
+    char barbuf[32];
+    ffrac = p->files ? (double)p->done / (double)p->files : 1.0;
+    bfrac = p->bytes ? (double)p->bytes_done / (double)p->bytes : ffrac;
+    /* Largest files go first, so bytes run ahead of files; average the two. */
+    frac = (ffrac + bfrac) / 2;
+    if (frac > 0 && frac < 1 && elapsed > 1) {
+        uint64_t left = (uint64_t)(elapsed / frac - elapsed);
+        sprintf(eta,"%"PRIu64":%02u:%02u",left/3600,(unsigned)(left/60%60),(unsigned)(left%60));
+    } else if (frac >= 1)
+        strcpy(eta,"0:00:00");
+    fill = (int)(ffrac * bar);
+    for (i=0; i<bar; i++)
+        barbuf[i] = i < fill ? '#' : '-';
+    barbuf[bar] = 0;
+    fprintf(stderr,"\r%s [%s] %s/%s files %5.1f%%  %s/%s  %s files/s  ETA %s   ",
+            p->label,barbuf,many_num(done,p->done),many_num(files,p->files),ffrac*100,
+            many_size(bdone,p->bytes_done),many_size(btotal,p->bytes),
+            many_num(rate,elapsed > 0 ? (uint64_t)(p->done/elapsed) : 0),eta);
+    fflush(stderr);
+    p->last = now;
+    p->shown = 1;
+}
+
+static void many_progress_start(struct ManyProgress *p, const char *label, struct ManyFiles *set) {
+    size_t i;
+    memset(p,0,sizeof(*p));
+    p->label = label;
+    p->files = set->count;
+    for (i=0; i<set->count; i++)
+        p->bytes += (uint64_t)set->files[i].original.st_size;
+    p->start = p->last = many_now();
+    if (!ManyVerbose)
+        many_progress_draw(p,p->start);
+}
+
+/* Callers serialise calls (they already hold their queue lock). */
+static void many_progress_step(struct ManyProgress *p, const struct ManyFile *file) {
+    double now;
+    p->done++;
+    p->bytes_done += (uint64_t)file->original.st_size;
+    if (ManyVerbose)
+        return;
+    now = many_now();
+    if (now - p->last >= 0.5)
+        many_progress_draw(p,now);
+}
+
+static void many_progress_end(struct ManyProgress *p) {
+    if (ManyVerbose)
+        return;
+    many_progress_draw(p,many_now());
+    fprintf(stderr,"\n");
+}
+
+/* Per-file step run by many_pool; returns nonzero (with errno set) on failure. */
+typedef int (*ManyFileFn)(struct ManyFile *file, char *scratch);
+
+struct ManyPool {
+    struct ManyFiles *set;
+    ManyFileFn fn;
+    size_t scratch, next, failed;
+    int failed_errno;
+    lock *mutex;
+    struct ManyProgress progress;
+};
+
+static void many_pool_worker(void *payload) {
+    struct ManyPool *pool = payload;
+    char *scratch = pool->scratch ? malloc(pool->scratch) : NULL;
+    if (pool->scratch && !scratch) {
+        fprintf(stderr,"\nNot enough memory for many-to-many worker buffers\n");
+        fatal_exit();
+    }
+    for (;;) {
+        size_t i;
+        int failed, saved;
+        possess(pool->mutex);
+        if (pool->failed != SIZE_MAX || pool->next >= pool->set->count) {
+            release(pool->mutex);
+            break;
+        }
+        i = pool->next++;
+        release(pool->mutex);
+        errno = 0;
+        failed = pool->fn(&pool->set->files[i],scratch);
+        saved = errno;
+        possess(pool->mutex);
+        if (!failed)
+            many_progress_step(&pool->progress,&pool->set->files[i]);
+        else if (pool->failed == SIZE_MAX) {
+            pool->failed = i;
+            pool->failed_errno = saved;
+        }
+        release(pool->mutex);
+    }
+    free(scratch);
+}
+
+/* Runs fn on every file with up to `jobs` threads behind one progress bar.
+   After a failure no further files are started; returns the failing index
+   (errno restored), or SIZE_MAX when all succeeded. */
+static size_t many_pool(struct ManyFiles *set, int jobs, const char *label, ManyFileFn fn, size_t scratch) {
+    struct ManyPool pool;
+    thread **workers;
+    int i;
+    memset(&pool,0,sizeof(pool));
+    pool.set = set;
+    pool.fn = fn;
+    pool.scratch = scratch;
+    pool.failed = SIZE_MAX;
+    if (jobs < 1)
+        jobs = 1;
+    if ((size_t)jobs > set->count)
+        jobs = set->count ? (int)set->count : 1;
+    pool.mutex = new_lock(0);
+    workers = calloc((size_t)jobs,sizeof(*workers));
+    if (!pool.mutex || !workers) {
+        fprintf(stderr,"Cannot start many-to-many workers\n");
+        fatal_exit();
+    }
+    many_progress_start(&pool.progress,label,set);
+    for (i=0; i<jobs; i++)
+        workers[i] = launch(many_pool_worker,&pool);
+    for (i=0; i<jobs; i++)
+        join(workers[i]);
+    many_progress_end(&pool.progress);
+    free(workers);
+    free_lock(pool.mutex);
+    if (pool.failed != SIZE_MAX)
+        errno = pool.failed_errno;
+    return pool.failed;
+}
+
+#ifdef _WIN32
+static void many_fill_stat(struct stat *sb, DWORD attributes, DWORD size_high, DWORD size_low, FILETIME written) {
+    uint64_t ticks = ((uint64_t)written.dwHighDateTime << 32) | written.dwLowDateTime;
+    memset(sb,0,sizeof(*sb));
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY)
+        sb->st_mode = S_IFDIR | 0755;
+    else
+        sb->st_mode = S_IFREG | ((attributes & FILE_ATTRIBUTE_READONLY) ? 0444 : 0644);
+    sb->st_nlink = 1;
+    sb->st_size = (off_t)(((uint64_t)size_high << 32) | size_low);
+    sb->st_mtime = (time_t)((ticks - UINT64_C(116444736000000000)) / 10000000);
+}
+#endif
+
+/* The C runtime's stat() reports success with a wrong size and mode for paths
+ * longer than MAX_PATH, so Windows asks the file system directly. */
+static int many_stat(const char *path, struct stat *sb) {
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExA(path,GetFileExInfoStandard,&data)) {
+        DWORD error = GetLastError();
+        errno = (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) ? ENOENT : EACCES;
+        return -1;
+    }
+    many_fill_stat(sb,data.dwFileAttributes,data.nFileSizeHigh,data.nFileSizeLow,data.ftLastWriteTime);
+    return 0;
+#else
+    return stat(path,sb);
+#endif
+}
+
+/* -e filter: when set, only files whose names end in one of these extensions are processed. */
+static char **ManyExts;
+static size_t ManyExtCount;
+
+static void many_add_extensions(const char *list) {
+    const char *start = list;
+    while (*start) {
+        const char *end = strchr(start,',');
+        size_t len = end ? (size_t)(end-start) : strlen(start);
+        while (len && *start == '.') {
+            start++;
+            len--;
+        }
+        if (len) {
+            char **grown = realloc(ManyExts,(ManyExtCount+1)*sizeof(*ManyExts));
+            char *ext = malloc(len+2);
+            if (!grown || !ext) {
+                fprintf(stderr,"Cannot allocate extension list\n");
+                fatal_exit();
+            }
+            ext[0] = '.';
+            memcpy(ext+1,start,len);
+            ext[len+1] = 0;
+            ManyExts = grown;
+            ManyExts[ManyExtCount++] = ext;
+        }
+        if (!end)
+            break;
+        start = end+1;
+    }
+}
+
+static int many_extension_wanted(const char *path) {
+    size_t x, plen = strlen(path);
+    if (!ManyExtCount)
+        return 1;
+    for (x=0; x<ManyExtCount; x++) {
+        size_t elen = strlen(ManyExts[x]), i;
+        if (elen >= plen)
+            continue;
+        for (i=0; i<elen; i++)
+            if (tolower((unsigned char)path[plen-elen+i]) != tolower((unsigned char)ManyExts[x][i]))
+                break;
+        if (i == elen)
+            return 1;
+    }
+    return 0;
+}
+
+static int many_path_compare(const void *a, const void *b) {
+    const struct ManyFile *left = a, *right = b;
+#ifdef _WIN32
+    return _stricmp(left->path,right->path);
+#else
+    return strcmp(left->path,right->path);
+#endif
+}
+
+/* Oldest file first, so it keeps each shared line; path order breaks ties. */
+static int many_age_compare(const void *a, const void *b) {
+    const struct ManyFile *left = a, *right = b;
+    if (left->age != right->age)
+        return left->age < right->age ? -1 : 1;
+    return many_path_compare(a,b);
+}
+
+/* Give a staged result the original file's times, so a rewritten file keeps
+   its age (and its priority) in later or resumed runs. */
+static int many_restore_times(const struct ManyFile *file, const char *staged) {
+#ifdef _WIN32
+    int ok;
+    HANDLE handle = CreateFileA(staged,FILE_WRITE_ATTRIBUTES,0,NULL,OPEN_EXISTING,0,NULL);
+    if (handle == INVALID_HANDLE_VALUE)
+        return -1;
+    ok = SetFileTime(handle,&file->created,&file->accessed,&file->modified);
+    CloseHandle(handle);
+    return ok ? 0 : -1;
+#elif defined(__linux__)
+    struct timespec times[2];
+    times[0] = file->original.st_atim;
+    times[1] = file->original.st_mtim;
+    return utimensat(AT_FDCWD,staged,times,0);
+#else
+    struct utimbuf times;
+    times.actime = file->original.st_atime;
+    times.modtime = file->original.st_mtime;
+    return utime(staged,&times);
+#endif
+}
+
+static struct ManyFile *ManyIdentityFiles;
+
+/* Fields that must all match for two paths to be treated as one file.  Size
+   and times are included because some drivers (e.g. StableBit DrivePool)
+   report the same file index for every file. */
+static int many_file_key_compare(const struct ManyFile *left, const struct ManyFile *right) {
+    if (left->volume != right->volume)
+        return left->volume < right->volume ? -1 : 1;
+    if (left->identity_high != right->identity_high)
+        return left->identity_high < right->identity_high ? -1 : 1;
+    if (left->identity != right->identity)
+        return left->identity < right->identity ? -1 : 1;
+    if (left->original.st_size != right->original.st_size)
+        return left->original.st_size < right->original.st_size ? -1 : 1;
+    if (left->original.st_mtime != right->original.st_mtime)
+        return left->original.st_mtime < right->original.st_mtime ? -1 : 1;
+    if (left->age != right->age)
+        return left->age < right->age ? -1 : 1;
+    return 0;
+}
+
+/* Orders by file identity, then by path order so the first path is kept. */
+static int many_identity_compare(const void *a, const void *b) {
+    const struct ManyFile *left = &ManyIdentityFiles[*(const size_t *)a];
+    const struct ManyFile *right = &ManyIdentityFiles[*(const size_t *)b];
+    int result = many_file_key_compare(left,right);
+    if (result)
+        return result;
+    return *(const size_t *)a < *(const size_t *)b ? -1 : *(const size_t *)a > *(const size_t *)b;
+}
+
+/* Staging files are named "<original>.rling-<pid>-<attempt>.tmp"; only treat a
+   name as one when it has exactly that shape and <original> exists beside it. */
+static int many_is_staging(const char *path) {
+    const char *marker = NULL, *p, *s;
+    struct stat sb;
+    char *original;
+    size_t prefix;
+    int found;
+
+    for (p = strstr(path,".rling-"); p; p = strstr(p + 1,".rling-"))
+        marker = p;
+    if (!marker || marker == path || marker[-1] == '/' || marker[-1] == '\\')
+        return 0;
+    s = marker + 7;
+    if (!isdigit((unsigned char)*s))
+        return 0;
+    while (isdigit((unsigned char)*s))
+        s++;
+    if (*s++ != '-' || !isdigit((unsigned char)*s))
+        return 0;
+    while (isdigit((unsigned char)*s))
+        s++;
+    if (strcmp(s,".tmp"))
+        return 0;
+    prefix = (size_t)(marker - path);
+    original = malloc(prefix + 1);
+    if (!original)
+        return 0;
+    memcpy(original,path,prefix);
+    original[prefix] = '\0';
+    found = !many_stat(original,&sb) && S_ISREG(sb.st_mode);
+    free(original);
+    return found;
+}
+
+#ifdef _WIN32
+/* GetFullPathNameA is capped at MAX_PATH even when long paths are enabled. */
+static char *many_full_path(const char *path) {
+    char *absolute = NULL;
+    int wlen = MultiByteToWideChar(CP_ACP,0,path,-1,NULL,0);
+    wchar_t *wide = wlen > 0 ? malloc((size_t)wlen*sizeof(wchar_t)) : NULL;
+    if (wide && MultiByteToWideChar(CP_ACP,0,path,-1,wide,wlen) > 0) {
+        DWORD need = GetFullPathNameW(wide,0,NULL,NULL);
+        wchar_t *full = need ? malloc((size_t)need*sizeof(wchar_t)) : NULL;
+        if (full && GetFullPathNameW(wide,need,full,NULL) - 1 < need - 1) {
+            int alen = WideCharToMultiByte(CP_ACP,0,full,-1,NULL,0,NULL,NULL);
+            if (alen > 0 && (absolute = malloc((size_t)alen)) != NULL &&
+                WideCharToMultiByte(CP_ACP,0,full,-1,absolute,alen,NULL,NULL) <= 0) {
+                free(absolute);
+                absolute = NULL;
+            }
+        }
+        free(full);
+    }
+    free(wide);
+    return absolute;
+}
+#else
+static void many_add_dir(struct ManyFiles *set, const char *path);
+#endif
+
+static struct ManyFile *many_new_entry(struct ManyFiles *set) {
+    if (set->count == set->capacity) {
+        struct ManyFile *larger;
+        size_t grown = set->capacity ? set->capacity * 2 : 256;
+        if (grown > SIZE_MAX / sizeof(*larger) ||
+            !(larger = realloc(set->files,grown*sizeof(*larger)))) {
+            fprintf(stderr,"Cannot allocate many-to-many file list\n");
+            fatal_exit();
+        }
+        set->files = larger;
+        set->capacity = grown;
+    }
+    memset(&set->files[set->count],0,sizeof(set->files[0]));
+    return &set->files[set->count++];
+}
+
+/* Adds one named file. Identity, times and the content checks are filled in
+   later by many_inspect, which runs on all files in parallel. */
+static void many_add(struct ManyFiles *set, const char *path) {
+    struct stat sb;
+    struct ManyFile *entry;
+    char *absolute;
+
+    if (many_stat(path,&sb)) {
+        fprintf(stderr,"Cannot access many-to-many input \"%s\": %s\n",path,strerror(errno));
+        fatal_exit();
+    }
+#ifndef _WIN32
+    if (S_ISDIR(sb.st_mode)) {
+        many_add_dir(set,path);
+        return;
+    }
+#endif
+    if (S_ISREG(sb.st_mode) && !many_extension_wanted(path))
+        return;
+    if (S_ISREG(sb.st_mode) && many_is_staging(path)) {
+        fprintf(stderr,"Skipping leftover rling staging file \"%s\"\n",path);
+        return;
+    }
+    if (!S_ISREG(sb.st_mode)) {
+        fprintf(stderr,"Many-to-many mode requires regular files: \"%s\"\n",path);
+        fatal_exit();
+    }
+#ifdef _WIN32
+    {
+        DWORD attributes = GetFileAttributesA(path);
+        if (attributes == INVALID_FILE_ATTRIBUTES ||
+            (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY))) {
+            fprintf(stderr,"Many-to-many mode requires writable, non-linked files: \"%s\"\n",path);
+            fatal_exit();
+        }
+    }
+    absolute = many_full_path(path);
+#else
+    {
+        struct stat linkstat;
+        if (lstat(path,&linkstat) || S_ISLNK(linkstat.st_mode) || sb.st_nlink > 1) {
+            fprintf(stderr,"Many-to-many mode does not rewrite linked files: \"%s\"\n",path);
+            fatal_exit();
+        }
+    }
+    absolute = realpath(path,NULL);
+#endif
+    if (!absolute) {
+        fprintf(stderr,"Cannot resolve full path of many-to-many input \"%s\": %s\n",path,strerror(errno));
+        fatal_exit();
+    }
+    entry = many_new_entry(set);
+#ifndef _WIN32
+    entry->volume = (uint64_t)sb.st_dev;
+    entry->identity = (uint64_t)sb.st_ino;
+#ifdef __linux__
+    entry->age = (uint64_t)sb.st_mtim.tv_sec * 1000000000u + (uint64_t)sb.st_mtim.tv_nsec;
+#else
+    entry->age = (uint64_t)sb.st_mtime;
+#endif
+#endif
+    entry->path = absolute;
+    entry->original = sb;
+}
+
+static char *many_join(const char *dir, const char *name) {
+    size_t dlen = strlen(dir), nlen = strlen(name);
+    int sep = dlen && dir[dlen-1] != '/'
+#ifdef _WIN32
+              && dir[dlen-1] != '\\' && dir[dlen-1] != ':'
+#endif
+              ;
+    char *path = malloc(dlen + nlen + 2);
+    if (!path) {
+        fprintf(stderr,"Cannot allocate many-to-many file list\n");
+        fatal_exit();
+    }
+    memcpy(path,dir,dlen);
+#ifdef _WIN32
+    if (sep)
+        path[dlen++] = '\\';
+#else
+    if (sep)
+        path[dlen++] = '/';
+#endif
+    memcpy(path+dlen,name,nlen+1);
+    return path;
+}
+
+/* Adds every file below a directory.  Linked directories (junctions, symlinks)
+   are not followed, so a link back up the tree cannot loop. */
+#ifdef _WIN32
+/* Directory listing uses the wide API: WIN32_FIND_DATAA holds only 260 bytes,
+   which a UTF-8 name of 260 non-Latin characters overflows. */
+static HANDLE many_find_first(const char *pattern, WIN32_FIND_DATAW *fd) {
+    HANDLE find = INVALID_HANDLE_VALUE;
+    int wlen = MultiByteToWideChar(CP_ACP,0,pattern,-1,NULL,0);
+    wchar_t *wide = wlen > 0 ? malloc((size_t)wlen*sizeof(wchar_t)) : NULL;
+    if (wide && MultiByteToWideChar(CP_ACP,0,pattern,-1,wide,wlen) > 0)
+        find = FindFirstFileExW(wide,FindExInfoBasic,fd,FindExSearchNameMatch,NULL,
+                                FIND_FIRST_EX_LARGE_FETCH);
+    else
+        SetLastError(ERROR_INVALID_NAME);
+    free(wide);
+    return find;
+}
+
+/* Returns the name in the process code page, or NULL if it cannot be represented. */
+static char *many_find_name(const WIN32_FIND_DATAW *fd) {
+    UINT cp = GetACP();
+    DWORD flags = cp == CP_UTF8 ? WC_ERR_INVALID_CHARS : 0;
+    BOOL lossy = FALSE;
+    char *name;
+    int len = WideCharToMultiByte(cp,flags,fd->cFileName,-1,NULL,0,NULL,cp == CP_UTF8 ? NULL : &lossy);
+    if (len <= 0 || lossy || !(name = malloc((size_t)len)))
+        return NULL;
+    if (WideCharToMultiByte(cp,flags,fd->cFileName,-1,name,len,NULL,NULL) <= 0) {
+        free(name);
+        return NULL;
+    }
+    return name;
+}
+
+static int many_find_dots(const WIN32_FIND_DATAW *fd) {
+    return !wcscmp(fd->cFileName,L".") || !wcscmp(fd->cFileName,L"..");
+}
+
+/* Directories waiting to be listed, shared by the scanning threads. */
+struct ManyWalk {
+    lock *mutex;
+    char **dirs;
+    size_t ndirs, capdirs, dirs_done;
+    uint64_t files_found;
+    int busy;
+    struct ManyFiles *set;
+    double start, last;
+};
+
+static void many_dir_push(char ***dirs, size_t *count, size_t *cap, char *dir) {
+    if (*count == *cap) {
+        size_t grown = *cap ? *cap * 2 : 64;
+        char **larger = realloc(*dirs,grown*sizeof(*larger));
+        if (!larger) {
+            fprintf(stderr,"\nCannot allocate many-to-many directory list\n");
+            fatal_exit();
+        }
+        *dirs = larger;
+        *cap = grown;
+    }
+    (*dirs)[(*count)++] = dir;
+}
+
+static void many_walk_draw(struct ManyWalk *walk, double now) {
+    char dirs[32], files[32], rate[32];
+    double elapsed = now - walk->start;
+    fprintf(stderr,"\rScanning   %s folders, %s files found  %s files/s   ",
+            many_num(dirs,walk->dirs_done),many_num(files,walk->files_found),
+            many_num(rate,elapsed > 0 ? (uint64_t)(walk->files_found/elapsed) : 0));
+    fflush(stderr);
+    walk->last = now;
+}
+
+/* Handles one entry of the absolute directory dir.  Subdirectories go to
+   subdirs; wanted files are added using the listing's size, attributes and
+   times, so nothing is opened here. */
+static void many_take_found(struct ManyFiles *set, const char *dir, const WIN32_FIND_DATAW *fd,
+                            char ***subdirs, size_t *nsub, size_t *capsub) {
+    struct ManyFile *entry;
+    char *name, *child;
+    if (many_find_dots(fd))
+        return;
+    name = many_find_name(fd);
+    if (!name) {
+        fprintf(stderr,"\nSkipping a file in \"%s\" whose name cannot be represented\n",dir);
+        return;
+    }
+    child = many_join(dir,name);
+    free(name);
+    if (fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        if (fd->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            fprintf(stderr,"\nNot following linked directory \"%s\"\n",child);
+            free(child);
+            return;
+        }
+        many_dir_push(subdirs,nsub,capsub,child);
+        return;
+    }
+    if (!many_extension_wanted(child)) {
+        free(child);
+        return;
+    }
+    if (many_is_staging(child)) {
+        fprintf(stderr,"\nSkipping leftover rling staging file \"%s\"\n",child);
+        free(child);
+        return;
+    }
+    if (fd->dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY)) {
+        fprintf(stderr,"\nMany-to-many mode requires writable, non-linked files: \"%s\"\n",child);
+        fatal_exit();
+    }
+    entry = many_new_entry(set);
+    entry->path = child;
+    many_fill_stat(&entry->original,fd->dwFileAttributes,fd->nFileSizeHigh,fd->nFileSizeLow,
+                   fd->ftLastWriteTime);
+}
+
+static void many_list_dir(struct ManyFiles *set, const char *dir, char ***subdirs, size_t *nsub, size_t *capsub) {
+    WIN32_FIND_DATAW fd;
+    HANDLE find;
+    DWORD error;
+    char *pattern = many_join(dir,"*");
+    find = many_find_first(pattern,&fd);
+    free(pattern);
+    if (find == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND)
+            return;
+        fprintf(stderr,"\nCannot list many-to-many directory \"%s\" (Windows error %lu)\n",dir,(unsigned long)error);
+        fatal_exit();
+    }
+    do {
+        many_take_found(set,dir,&fd,subdirs,nsub,capsub);
+    } while (FindNextFileW(find,&fd));
+    error = GetLastError();
+    FindClose(find);
+    if (error != ERROR_NO_MORE_FILES) {
+        fprintf(stderr,"\nCannot list many-to-many directory \"%s\" (Windows error %lu)\n",dir,(unsigned long)error);
+        fatal_exit();
+    }
+}
+
+/* Each scanner lists one directory at a time, queueing its subdirectories
+   for any idle scanner, and keeps its files locally until the walk ends. */
+static void many_walk_worker(void *payload) {
+    struct ManyWalk *walk = payload;
+    struct ManyFiles local;
+    char **subdirs = NULL;
+    size_t nsub, capsub = 0, i;
+    memset(&local,0,sizeof(local));
+    for (;;) {
+        char *dir;
+        size_t before = local.count;
+        double now;
+        possess(walk->mutex);
+        while (!walk->ndirs && walk->busy) {
+            release(walk->mutex);
+            Sleep(1);
+            possess(walk->mutex);
+        }
+        if (!walk->ndirs) {
+            release(walk->mutex);
+            break;
+        }
+        dir = walk->dirs[--walk->ndirs];
+        walk->busy++;
+        release(walk->mutex);
+        nsub = 0;
+        many_list_dir(&local,dir,&subdirs,&nsub,&capsub);
+        free(dir);
+        possess(walk->mutex);
+        for (i=0; i<nsub; i++)
+            many_dir_push(&walk->dirs,&walk->ndirs,&walk->capdirs,subdirs[i]);
+        walk->busy--;
+        walk->dirs_done++;
+        walk->files_found += local.count - before;
+        now = many_now();
+        if (!ManyVerbose && now - walk->last >= 0.5)
+            many_walk_draw(walk,now);
+        release(walk->mutex);
+    }
+    possess(walk->mutex);
+    for (i=0; i<local.count; i++)
+        *many_new_entry(walk->set) = local.files[i];
+    release(walk->mutex);
+    free(local.files);
+    free(subdirs);
+}
+
+/* Like expand_wildcards, but keeps matching directories so they are walked. */
+static void many_expand(struct ManyFiles *set, struct ManyWalk *walk, const char *pattern) {
+    WIN32_FIND_DATAW fd;
+    HANDLE find;
+    DWORD error;
+    char *dir, *absolute;
+    const char *slash = strrchr(pattern,'\\'), *fwd = strrchr(pattern,'/'), *colon = strrchr(pattern,':');
+    size_t dlen;
+    if (!strpbrk(pattern,"*?")) {
+        struct stat sb;
+        DWORD attributes;
+        if (many_stat(pattern,&sb)) {
+            fprintf(stderr,"Cannot access many-to-many input \"%s\": %s\n",pattern,strerror(errno));
+            fatal_exit();
+        }
+        if (!S_ISDIR(sb.st_mode)) {
+            many_add(set,pattern);
+            return;
+        }
+        attributes = GetFileAttributesA(pattern);
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            fprintf(stderr,"Not following linked directory \"%s\"\n",pattern);
+            return;
+        }
+        absolute = many_full_path(pattern);
+        if (!absolute) {
+            fprintf(stderr,"Cannot resolve full path of many-to-many input \"%s\"\n",pattern);
+            fatal_exit();
+        }
+        many_dir_push(&walk->dirs,&walk->ndirs,&walk->capdirs,absolute);
+        return;
+    }
+    if (fwd > slash)
+        slash = fwd;
+    if (colon > slash)
+        slash = colon;
+    dlen = slash ? (size_t)(slash - pattern) + 1 : 0;
+    find = many_find_first(pattern,&fd);
+    if (find == INVALID_HANDLE_VALUE) {
+        fprintf(stderr,"No files match many-to-many pattern \"%s\"\n",pattern);
+        fatal_exit();
+    }
+    dir = malloc(dlen + 2);
+    if (!dir) {
+        fprintf(stderr,"Cannot allocate many-to-many file list\n");
+        fatal_exit();
+    }
+    memcpy(dir,pattern,dlen);
+    strcpy(dir+dlen,dlen ? "" : ".");
+    absolute = many_full_path(dir);
+    if (!absolute) {
+        fprintf(stderr,"Cannot resolve full path of many-to-many pattern \"%s\"\n",pattern);
+        fatal_exit();
+    }
+    do {
+        many_take_found(set,absolute,&fd,&walk->dirs,&walk->ndirs,&walk->capdirs);
+    } while (FindNextFileW(find,&fd));
+    error = GetLastError();
+    FindClose(find);
+    if (error != ERROR_NO_MORE_FILES) {
+        fprintf(stderr,"Cannot list many-to-many pattern \"%s\" (Windows error %lu)\n",pattern,(unsigned long)error);
+        fatal_exit();
+    }
+    free(absolute);
+    free(dir);
+}
+
+/* Lists every queued directory with up to `jobs` scanning threads. */
+static void many_walk(struct ManyWalk *walk, int jobs) {
+    thread **workers;
+    int i;
+    if (!walk->ndirs)
+        return;
+    if (jobs < 1)
+        jobs = 1;
+    walk->mutex = new_lock(0);
+    workers = calloc((size_t)jobs,sizeof(*workers));
+    if (!walk->mutex || !workers) {
+        fprintf(stderr,"Cannot start many-to-many directory scanners\n");
+        fatal_exit();
+    }
+    walk->files_found = walk->set->count;
+    walk->start = walk->last = many_now();
+    if (!ManyVerbose)
+        many_walk_draw(walk,walk->start);
+    for (i=0; i<jobs; i++)
+        workers[i] = launch(many_walk_worker,walk);
+    for (i=0; i<jobs; i++)
+        join(workers[i]);
+    if (!ManyVerbose) {
+        many_walk_draw(walk,many_now());
+        fprintf(stderr,"\n");
+    }
+    free(workers);
+    free_lock(walk->mutex);
+}
+
+typedef BOOL (WINAPI *ManyIdQuery)(HANDLE,int,LPVOID,DWORD);
+static ManyIdQuery ManyQueryId;
+#else
+static void many_add_dir(struct ManyFiles *set, const char *path) {
+    struct stat linkstat;
+    struct dirent *entry;
+    DIR *dir;
+    if (!lstat(path,&linkstat) && S_ISLNK(linkstat.st_mode)) {
+        fprintf(stderr,"Not following linked directory \"%s\"\n",path);
+        return;
+    }
+    dir = opendir(path);
+    if (!dir) {
+        fprintf(stderr,"Cannot list many-to-many directory \"%s\": %s\n",path,strerror(errno));
+        fatal_exit();
+    }
+    while ((entry = readdir(dir))) {
+        char *child;
+        if (!strcmp(entry->d_name,".") || !strcmp(entry->d_name,".."))
+            continue;
+        child = many_join(path,entry->d_name);
+        many_add(set,child);
+        free(child);
+    }
+    closedir(dir);
+}
+#endif
+
+/* Opens each file once: records its identity and times, skips compressed
+   files, and notes whether the last line lacks a newline. */
+static int many_inspect_file(struct ManyFile *file, char *scratch) {
+    unsigned char head[16];
+    size_t got = 0;
+    int last = EOF;
+    (void)scratch;
+#ifdef _WIN32
+    {
+        BY_HANDLE_FILE_INFORMATION info;
+        /* FILE_ID_INFO: the 128-bit id is unique on ReFS and pooled drives
+           where nFileIndex is not. */
+        struct { uint64_t volume; unsigned char id[16]; } id_info;
+        LARGE_INTEGER offset;
+        DWORD n = 0;
+        unsigned char tail;
+        HANDLE handle = CreateFileA(file->path,GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL,OPEN_EXISTING,0,NULL);
+        if (handle == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(handle,&info)) {
+            DWORD error = GetLastError();
+            if (handle != INVALID_HANDLE_VALUE)
+                CloseHandle(handle);
+            fprintf(stderr,"\nCannot identify many-to-many input \"%s\" (Windows error %lu)\n",
+                    file->path,(unsigned long)error);
+            fatal_exit();
+        }
+        if (info.nNumberOfLinks > 1) {
+            CloseHandle(handle);
+            fprintf(stderr,"\nMany-to-many mode does not rewrite hard-linked files: \"%s\"\n",file->path);
+            fatal_exit();
+        }
+        /* The open file is authoritative; directory listings can hold a stale size. */
+        many_fill_stat(&file->original,info.dwFileAttributes,info.nFileSizeHigh,info.nFileSizeLow,
+                       info.ftLastWriteTime);
+        file->volume = info.dwVolumeSerialNumber;
+        file->identity = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+        if (ManyQueryId && ManyQueryId(handle,18 /* FileIdInfo */,&id_info,sizeof(id_info))) {
+            file->volume = id_info.volume;
+            memcpy(&file->identity,id_info.id,8);
+            memcpy(&file->identity_high,id_info.id+8,8);
+        }
+        file->created = info.ftCreationTime;
+        file->accessed = info.ftLastAccessTime;
+        file->modified = info.ftLastWriteTime;
+        file->age = ((uint64_t)info.ftCreationTime.dwHighDateTime << 32) | info.ftCreationTime.dwLowDateTime;
+        if (file->original.st_size) {
+            if (ReadFile(handle,head,sizeof(head),&n,NULL))
+                got = n;
+            offset.QuadPart = -1;
+            if (!crd_is_compressed(head,got) && SetFilePointerEx(handle,offset,NULL,FILE_END) &&
+                ReadFile(handle,&tail,1,&n,NULL) && n == 1)
+                last = tail;
+        }
+        CloseHandle(handle);
+    }
+#else
+    if (file->original.st_size) {
+        FILE *probe = fopen(file->path,"rb");
+        if (probe) {
+            got = fread(head,1,sizeof(head),probe);
+            if (!crd_is_compressed(head,got) && !fseeko(probe,-1,SEEK_END))
+                last = fgetc(probe);
+            fclose(probe);
+        }
+    }
+#endif
+    if (!file->original.st_size)
+        return 0;
+    if (crd_is_compressed(head,got)) {
+        many_skip(file);
+        return 0;
+    }
+    if (last == EOF) {
+        fprintf(stderr,"\nCannot inspect \"%s\"; no files rewritten\n",file->path);
+        fatal_exit();
+    }
+    file->append_newline = last != '\n';
+    return 0;
+}
+
+static void many_report(struct ManyFiles *set);
+
+static void many_collect(struct ManyFiles *set, int argc, char **argv, int jobs) {
+    int x;
+    size_t source, target;
+#ifdef _WIN32
+    struct ManyWalk walk;
+    memset(&walk,0,sizeof(walk));
+    walk.set = set;
+    for (x=0; x<argc; x++)
+        many_expand(set,&walk,argv[x]);
+    many_walk(&walk,jobs);
+    free(walk.dirs);
+    ManyQueryId = (ManyIdQuery)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                                      "GetFileInformationByHandleEx");
+#else
+    for (x=0; x<argc; x++) {
+        glob_t matches = {0};
+        size_t i;
+        int result = glob(argv[x],0,NULL,&matches);
+        if (result) {
+            fprintf(stderr,"Cannot expand many-to-many pattern \"%s\" (glob error %d)\n",argv[x],result);
+            globfree(&matches);
+            fatal_exit();
+        }
+        for (i=0; i<matches.gl_pathc; i++)
+            many_add(set,matches.gl_pathv[i]);
+        globfree(&matches);
+    }
+#endif
+    if (!set->count) {
+        fprintf(stderr,ManyExtCount ? "No regular files with the requested extensions (-e) matched the many-to-many inputs\n"
+                                    : "No regular files matched the many-to-many inputs\n");
+        fatal_exit();
+    }
+    qsort(set->files,set->count,sizeof(*set->files),many_path_compare);
+    for (source=0,target=0; source<set->count; source++) {
+        if (target && !many_path_compare(&set->files[target-1],&set->files[source])) {
+            free(set->files[source].path);
+            continue;
+        }
+        set->files[target++] = set->files[source];
+    }
+    set->count = target;
+    many_pool(set,jobs,"Checking  ",many_inspect_file,0);
+    /* The same file reached through junctions, subst drives or short names
+     * must be processed once, or its later copy would drop every line. */
+    if (set->count > 1) {
+        size_t *order = malloc(set->count*sizeof(*order));
+        char *drop = calloc(set->count,1);
+        if (!order || !drop) {
+            fprintf(stderr,"Cannot allocate many-to-many file list\n");
+            fatal_exit();
+        }
+        for (source=0; source<set->count; source++)
+            order[source] = source;
+        ManyIdentityFiles = set->files;
+        qsort(order,set->count,sizeof(*order),many_identity_compare);
+        for (source=1; source<set->count; source++) {
+            struct ManyFile *first = &set->files[order[source-1]], *next = &set->files[order[source]];
+            if (!many_file_key_compare(first,next)) {
+                fprintf(stderr,"\"%s\" is the same file as \"%s\"; processing it once\n",
+                        next->path,first->path);
+                drop[order[source]] = 1;
+                order[source] = order[source-1];
+            }
+        }
+        for (source=0,target=0; source<set->count; source++) {
+            if (drop[source]) {
+                free(set->files[source].path);
+                continue;
+            }
+            set->files[target++] = set->files[source];
+        }
+        set->count = target;
+        free(order);
+        free(drop);
+    }
+    many_drop_skipped(set);
+    if (!set->count) {
+        fprintf(stderr,"No uncompressed files left to process; nothing rewritten\n");
+        many_report(set);
+        exit(2);
+    }
+    qsort(set->files,set->count,sizeof(*set->files),many_age_compare);
+}
+
+struct ManyReadQueue {
+    struct ManyFiles *set;
+    size_t *order, next, done;
+    lock *mutex;
+    struct ManyProgress progress;
+};
+
+static int many_size_descending(const void *a, const void *b) {
+    const struct ManyFile *left = &ManyIdentityFiles[*(const size_t *)a];
+    const struct ManyFile *right = &ManyIdentityFiles[*(const size_t *)b];
+    if (left->original.st_size != right->original.st_size)
+        return left->original.st_size > right->original.st_size ? -1 : 1;
+    return *(const size_t *)a < *(const size_t *)b ? -1 : *(const size_t *)a > *(const size_t *)b;
+}
+
+static void many_read_file(struct ManyFile *file) {
+    uint64_t remaining = (uint64_t)file->original.st_size;
+    uint64_t used = file->start;
+    char extra;
+    CRD *input;
+    input = crd_open(file->path);
+    if (!input) {
+        fprintf(stderr,"Cannot read \"%s\": %s\n",file->path,strerror(errno));
+        fatal_exit();
+    }
+#ifdef _WIN32
+    {
+        BY_HANDLE_FILE_INFORMATION info;
+        HANDLE handle = (HANDLE)_get_osfhandle(input->fd);
+        if (!GetFileInformationByHandle(handle,&info) || info.nNumberOfLinks > 1) {
+            fprintf(stderr,"Many-to-many mode does not rewrite hard-linked files: \"%s\"\n",file->path);
+            fatal_exit();
+        }
+        if ((((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow) != (uint64_t)file->original.st_size) {
+            fprintf(stderr,"Input changed while reading \"%s\"; no files rewritten\n",file->path);
+            fatal_exit();
+        }
+    }
+#endif
+    crd_detect(input);
+    if (input->type != CRD_PLAIN) {
+        fprintf(stderr,"Many-to-many in-place mode requires uncompressed text: \"%s\"\n",file->path);
+        fatal_exit();
+    }
+    while (remaining) {
+        size_t chunk = remaining > REMOVE_READ_CHUNK ? REMOVE_READ_CHUNK : (size_t)remaining;
+        int got = crd_read(input,Fileinmem+used,chunk);
+        if (got <= 0) {
+            fprintf(stderr,"Input changed while reading \"%s\"; no files rewritten\n",file->path);
+            fatal_exit();
+        }
+        used += (uint64_t)got;
+        remaining -= (uint64_t)got;
+    }
+    if (crd_read(input,&extra,1) ||
+        (used > file->start && (Fileinmem[used-1] != '\n') != file->append_newline)) {
+        fprintf(stderr,"Input changed while reading \"%s\"; no files rewritten\n",file->path);
+        fatal_exit();
+    }
+    crd_close(input);
+    if (file->append_newline)
+        Fileinmem[used] = '\n';
+}
+
+/* Each reader takes the next file as soon as it finishes one, so a large file
+   never leaves the other reader slots idle. */
+static void many_read_worker(void *payload) {
+    struct ManyReadQueue *queue = payload;
+    for (;;) {
+        struct ManyFile *file;
+        size_t done;
+        possess(queue->mutex);
+        if (queue->next >= queue->set->count) {
+            release(queue->mutex);
+            return;
+        }
+        file = &queue->set->files[queue->order[queue->next++]];
+        if (ManyVerbose)
+            fprintf(stderr,"Reading many-to-many input \"%s\"\n",file->path);
+        release(queue->mutex);
+        many_read_file(file);
+        possess(queue->mutex);
+        done = ++queue->done;
+        if (ManyVerbose)
+            fprintf(stderr,"Finished reading %zu/%zu: \"%s\"\n",done,queue->set->count,file->path);
+        many_progress_step(&queue->progress,file);
+        release(queue->mutex);
+    }
+}
+
+static uint64_t many_read(struct ManyFiles *set, int concurrency) {
+    size_t i;
+    uint64_t capacity = 16, used = 0;
+    thread **readers;
+    struct ManyReadQueue queue;
+
+    memset(&queue,0,sizeof(queue));
+    queue.set = set;
+    queue.mutex = new_lock(0);
+    queue.order = malloc(set->count*sizeof(*queue.order));
+    for (i=0; i<set->count; i++) {
+        struct ManyFile *file = &set->files[i];
+        if (file->original.st_size < 0 ||
+            (uint64_t)file->original.st_size >= SIZE_MAX - capacity) {
+            fprintf(stderr,"Many-to-many inputs are too large for this system\n");
+            fatal_exit();
+        }
+        /* many_inspect_file already dropped compressed files and found each
+           missing final newline, so slices can be assigned without opening files. */
+        capacity += (uint64_t)file->original.st_size + file->append_newline;
+    }
+    capacity = 16;
+    for (i=0; i<set->count; i++) {
+        struct ManyFile *file = &set->files[i];
+        file->start = used;
+        used += (uint64_t)file->original.st_size + file->append_newline;
+        file->end = used;
+        capacity = used + 16;
+    }
+    if ((size_t)concurrency > set->count)
+        concurrency = (int)set->count;
+    Fileinmem = malloc((size_t)capacity);
+    readers = calloc(concurrency,sizeof(*readers));
+    if (!Fileinmem || !readers || !queue.mutex || !queue.order) {
+        fprintf(stderr,"Not enough memory for the many-to-many input set and reader pool\n");
+        fatal_exit();
+    }
+    /* Largest files first keeps the slowest reads from starting last. */
+    for (i=0; i<set->count; i++)
+        queue.order[i] = i;
+    ManyIdentityFiles = set->files;
+    qsort(queue.order,set->count,sizeof(*queue.order),many_size_descending);
+    fprintf(stderr,"Reading %zu many-to-many files with %d concurrent readers\n",set->count,concurrency);
+    many_progress_start(&queue.progress,"Reading  ",set);
+    for (i=0; i<(size_t)concurrency; i++)
+        readers[i] = launch(many_read_worker,&queue);
+    for (i=0; i<(size_t)concurrency; i++)
+        join(readers[i]);
+    many_progress_end(&queue.progress);
+    free(readers);
+    free(queue.order);
+    free_lock(queue.mutex);
+    Fileinmem[used] = '\n';
+    Fileend = Fileinmem+used;
+    Filesize = used;
+    fprintf(stderr,"Read %zu files as one input (%"PRIu64" bytes)\n",set->count,used);
+    return used;
+}
+
+#define MANY_SAMPLE (256*1024)
+#define MANY_SAMPLE_FILES 4096
+#define MANY_SAMPLE_ALWAYS (UINT64_C(16)*1024*1024)
+
+/* Estimates the total line count without reading everything: small files are
+   counted exactly, larger ones from samples at the start, middle and end. */
+static uint64_t many_estimate_lines(struct ManyFiles *set) {
+    char *buf = malloc(MANY_SAMPLE);
+    uint64_t total = 0, small_bytes = 0, small_files = 0, small_lines = 0, small_sampled = 0;
+    size_t i, stride = set->count > MANY_SAMPLE_FILES ? set->count / MANY_SAMPLE_FILES : 1;
+    struct ManyProgress progress;
+    if (!buf) {
+        fprintf(stderr,"Cannot allocate many-to-many sample buffer\n");
+        fatal_exit();
+    }
+    many_progress_start(&progress,"Estimating",set);
+    for (i=0; i<set->count; i++) {
+        uint64_t size = (uint64_t)set->files[i].original.st_size, sampled = 0, lines = 0, estimate;
+        uint64_t offsets[3];
+        int part, parts = 3;
+        FILE *f;
+        progress.bytes_done += size;
+        if (!size)
+            continue;
+        /* With many files, open only big ones and an even spread of the rest. */
+        if (stride > 1 && size < MANY_SAMPLE_ALWAYS) {
+            small_bytes += size;
+            small_files++;
+            if (i % stride)
+                continue;
+        }
+        f = fopen(set->files[i].path,"rb");
+        if (!f) {
+            fprintf(stderr,"Cannot read \"%s\": %s\n",set->files[i].path,strerror(errno));
+            fatal_exit();
+        }
+        if (size <= 3 * (uint64_t)MANY_SAMPLE) {
+            offsets[0] = 0;
+            parts = 1;
+        } else {
+            offsets[0] = 0;
+            offsets[1] = size / 2;
+            offsets[2] = size - MANY_SAMPLE;
+        }
+        for (part=0; part<parts; part++) {
+            size_t got, k;
+#ifdef _WIN32
+            if (_fseeki64(f,(__int64)offsets[part],SEEK_SET))
+#else
+            if (fseeko(f,(off_t)offsets[part],SEEK_SET))
+#endif
+                break;
+            do {
+                got = fread(buf,1,MANY_SAMPLE,f);
+                for (k=0; k<got; k++)
+                    lines += buf[k] == '\n';
+                sampled += got;
+            } while (parts == 1 && got == MANY_SAMPLE);
+        }
+        fclose(f);
+        if (sampled >= size)
+            estimate = lines + 1;
+        else
+            estimate = (uint64_t)((double)size * (double)lines / (double)(sampled ? sampled : 1)) + 1;
+        if (stride == 1 || size >= MANY_SAMPLE_ALWAYS)
+            total += estimate;
+        else {
+            small_lines += estimate;
+            small_sampled += size;
+        }
+        if (!ManyVerbose && many_now() - progress.last >= 0.5) {
+            progress.done = i;
+            many_progress_draw(&progress,many_now());
+        }
+    }
+    /* Scale the sampled small files up to all of them, plus one line each for a missing final newline. */
+    if (stride > 1 && small_sampled)
+        total += (uint64_t)((double)small_bytes * (double)small_lines / (double)small_sampled) + small_files;
+    else if (stride > 1)
+        total += small_bytes / 8 + small_files;
+    progress.done = set->count;
+    many_progress_end(&progress);
+    free(buf);
+    return total;
+}
+
+static void many_discard_outputs(struct ManyFiles *set) {
+    size_t i;
+    for (i=0; i<set->count; i++)
+        if (set->files[i].temporary)
+            unlink(set->files[i].temporary);
+}
+
+static int many_removed_descending(const void *a, const void *b) {
+    const struct ManyFile *left = *(const struct ManyFile * const *)a;
+    const struct ManyFile *right = *(const struct ManyFile * const *)b;
+    uint64_t lr = left->lines_in - left->lines_kept, rr = right->lines_in - right->lines_kept;
+    return lr < rr ? 1 : lr > rr ? -1 : 0;
+}
+
+static double many_percent(uint64_t part, uint64_t whole) {
+    return whole ? 100.0 * (double)part / (double)whole : 0.0;
+}
+
+/* Final statistics; needs lines_in, lines_kept and bytes_out filled for every file. */
+static void many_report(struct ManyFiles *set) {
+    uint64_t lines_in = 0, lines_kept = 0, bytes_in = 0, bytes_out = 0, changed = 0, emptied = 0, touched = 0;
+    struct ManyFile **order;
+    size_t i, shown;
+
+    for (i=0; i<set->count; i++) {
+        struct ManyFile *file = &set->files[i];
+        lines_in += file->lines_in;
+        lines_kept += file->lines_kept;
+        bytes_in += (uint64_t)file->original.st_size;
+        bytes_out += file->bytes_out;
+        if (file->lines_kept < file->lines_in)
+            touched++;
+        if (file->lines_kept < file->lines_in || file->bytes_out != (uint64_t)file->original.st_size)
+            changed++;
+        if (!file->lines_kept && file->original.st_size)
+            emptied++;
+    }
+    fprintf(stderr,"\nMany-to-many summary\n");
+    fprintf(stderr,"  Files processed:          %s\n",commify(set->count));
+    fprintf(stderr,"  Files with lines removed: %s\n",commify(touched));
+    fprintf(stderr,"  Files changed:            %s\n",commify(changed));
+    fprintf(stderr,"  Files now empty:          %s\n",commify(emptied));
+    fprintf(stderr,"  Lines read:               %s\n",commify(lines_in));
+    fprintf(stderr,"  Unique lines kept:        %s\n",commify(lines_kept));
+    fprintf(stderr,"  Duplicate lines removed:  %s",commify(lines_in-lines_kept));
+    fprintf(stderr," (%.2f%%)\n",many_percent(lines_in-lines_kept,lines_in));
+    fprintf(stderr,"  Bytes before:             %s\n",commify(bytes_in));
+    fprintf(stderr,"  Bytes after:              %s",commify(bytes_out));
+    if (bytes_out <= bytes_in) {
+        fprintf(stderr," (saved %s",commify(bytes_in-bytes_out));
+        fprintf(stderr,", %.2f%%)",many_percent(bytes_in-bytes_out,bytes_in));
+    }
+    fprintf(stderr,"\n");
+
+    if (!touched) {
+        many_skip_report();
+        return;
+    }
+    order = malloc(set->count*sizeof(*order));
+    if (!order) {
+        many_skip_report();
+        return;
+    }
+    for (i=0; i<set->count; i++)
+        order[i] = &set->files[i];
+    qsort(order,set->count,sizeof(*order),many_removed_descending);
+    fprintf(stderr,"  Most lines removed:\n");
+    for (shown=0; shown<10 && shown<set->count && order[shown]->lines_kept < order[shown]->lines_in; shown++) {
+        fprintf(stderr,"    %15s",commify(order[shown]->lines_in-order[shown]->lines_kept));
+        fprintf(stderr," of %-15s \"%s\"\n",commify(order[shown]->lines_in),order[shown]->path);
+    }
+    free(order);
+    many_skip_report();
+}
+
+#define MANY_WRITE_BUFFER (4*1024*1024)
+#define MANY_DELETED UINT64_C(0x8000000000000000)
+
+/* True when some line ends in CRLF, which the writer would normalise. */
+static int many_has_crlf(const struct ManyFile *file) {
+    const char *p = Fileinmem + file->start, *end = Fileinmem + file->end;
+    while (p < end && (p = memchr(p,'\r',(size_t)(end-p))) != NULL) {
+        if (p+1 < end && p[1] == '\n')
+            return 1;
+        p++;
+    }
+    return 0;
+}
+
+static uint64_t many_count_lines(const struct ManyFile *file) {
+    const char *p = Fileinmem + file->start, *end = Fileinmem + file->end;
+    uint64_t count = 0;
+    while (p < end && (p = memchr(p,'\n',(size_t)(end-p))) != NULL) {
+        count++;
+        p++;
+    }
+    return count;
+}
+
+/* Writes one file's kept lines to "<path>.rling-<pid>-<n>.tmp".  Files that
+   would come out byte-identical are left alone. */
+static int many_stage_file(struct ManyFile *file, char *buf) {
+    FILE *output = NULL;
+    int fd = -1, attempt, saved;
+    size_t buffered = 0;
+    uint64_t index, kept = 0;
+
+    /* -b drops duplicates from Sortlist instead of flagging them, so the
+       input's own line count is the reference. */
+    file->lines_in = many_count_lines(file);
+    file->rewrite = file->lines_kept < file->lines_in || file->append_newline || many_has_crlf(file);
+    if (!file->rewrite) {
+        file->bytes_out = (uint64_t)file->original.st_size;
+        return 0;
+    }
+    file->temporary = malloc(strlen(file->path)+80);
+    if (!file->temporary) {
+        errno = ENOMEM;
+        return -1;
+    }
+    for (attempt=0; attempt<100; attempt++) {
+        sprintf(file->temporary,"%s.rling-%d-%d.tmp",file->path,getpid(),attempt);
+        fd = open(file->temporary,O_WRONLY | O_CREAT | O_EXCL
+#ifdef O_BINARY
+                  | O_BINARY
+#endif
+                  ,0600);
+        if (fd >= 0 || errno != EEXIST)
+            break;
+    }
+    if (fd < 0) {
+        /* Never remove a pre-existing file whose name we tried. */
+        saved = errno;
+        free(file->temporary);
+        file->temporary = NULL;
+        errno = saved;
+        return -1;
+    }
+    output = fdopen(fd,"wb");
+    if (!output) {
+        saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    for (index=file->sl_first; index<file->sl_end; index++) {
+        uint64_t raw = (uint64_t)Sortlist[index];
+        char *key = (char *)(raw & ~MANY_DELETED), *end;
+        size_t length;
+        if (raw & MANY_DELETED)
+            continue;
+        end = memchr(key,'\n',(size_t)(file->end-(uint64_t)(key-Fileinmem)));
+        if (!end) {
+            errno = EINVAL;
+            goto failed;
+        }
+        length = (size_t)(end-key);
+        if (length && key[length-1] == '\r')
+            length--;
+        if (length+1 > MANY_WRITE_BUFFER-buffered) {
+            if (buffered && fwrite(buf,1,buffered,output) != buffered)
+                goto failed;
+            buffered = 0;
+        }
+        if (length+1 > MANY_WRITE_BUFFER) {
+            if (fwrite(key,1,length,output) != length || fputc('\n',output) == EOF)
+                goto failed;
+        } else {
+            memcpy(buf+buffered,key,length);
+            buffered += length;
+            buf[buffered++] = '\n';
+        }
+        file->bytes_out += length+1;
+        kept++;
+    }
+    if (buffered && fwrite(buf,1,buffered,output) != buffered)
+        goto failed;
+#ifndef _WIN32
+    if (fchmod(fd,file->original.st_mode & 0777))
+        goto failed;
+#endif
+    if (fclose(output) || many_restore_times(file,file->temporary))
+        return -1;
+    file->lines_kept = kept;
+    if (ManyVerbose)
+        fprintf(stderr,"Staged %"PRIu64" unique lines for \"%s\"\n",kept,file->path);
+    return 0;
+
+failed:
+    saved = errno;
+    fclose(output);
+    errno = saved;
+    return -1;
+}
+
+static int many_verify_file(struct ManyFile *file, char *scratch) {
+    struct stat now;
+    (void)scratch;
+    if (!file->rewrite)
+        return 0;
+    if (many_stat(file->path,&now) || now.st_size != file->original.st_size ||
+        now.st_mtime != file->original.st_mtime ||
+        now.st_dev != file->original.st_dev || now.st_ino != file->original.st_ino) {
+        errno = 0;
+        return -1;
+    }
+    return 0;
+}
+
+static int many_replace_file(struct ManyFile *file, char *scratch) {
+    (void)scratch;
+    if (!file->rewrite)
+        return 0;
+#ifdef _WIN32
+    if (!MoveFileExA(file->temporary,file->path,MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return -1;
+#else
+    if (rename(file->temporary,file->path))
+        return -1;
+#endif
+    free(file->temporary);
+    file->temporary = NULL;
+    return 0;
+}
+
+static void many_write(struct ManyFiles *set, uint64_t lines, int jobs) {
+    size_t i, failed;
+    uint64_t index = 0;
+
+    /* Sortlist is in input order, so each file owns one contiguous range. */
+    for (i=0; i<set->count; i++) {
+        struct ManyFile *file = &set->files[i];
+        uint64_t removed = 0;
+        file->sl_first = index;
+        while (index < lines) {
+            uint64_t raw = (uint64_t)Sortlist[index];
+            if ((uint64_t)((char *)(raw & ~MANY_DELETED) - Fileinmem) >= file->end)
+                break;
+            removed += raw >> 63;
+            index++;
+        }
+        file->sl_end = index;
+        file->lines_kept = index - file->sl_first - removed;
+    }
+    failed = many_pool(set,jobs,"Writing  ",many_stage_file,MANY_WRITE_BUFFER);
+    if (failed != SIZE_MAX) {
+        fprintf(stderr,"Cannot stage many-to-many output for \"%s\": %s; no files rewritten\n",
+                set->files[failed].path,strerror(errno));
+        many_discard_outputs(set);
+        fatal_exit();
+    }
+    Write_global = 0;
+    for (i=0; i<set->count; i++)
+        Write_global += set->files[i].lines_kept;
+    /* Stage every result before replacing any input. */
+    failed = many_pool(set,jobs,"Verifying",many_verify_file,0);
+    if (failed != SIZE_MAX) {
+        fprintf(stderr,"Input changed before replacement: \"%s\"; no files rewritten\n",set->files[failed].path);
+        many_discard_outputs(set);
+        fatal_exit();
+    }
+    failed = many_pool(set,jobs,"Replacing",many_replace_file,0);
+    if (failed != SIZE_MAX) {
+        size_t done = 0;
+        for (i=0; i<set->count; i++)
+            done += set->files[i].rewrite && !set->files[i].temporary;
+        fprintf(stderr,"Cannot replace \"%s\"; %zu files already rewritten.\n"
+                       "Remaining results are saved for recovery:\n",set->files[failed].path,done);
+        for (i=0; i<set->count; i++)
+            if (set->files[i].temporary)
+                fprintf(stderr,"  %s\n",set->files[i].temporary);
+        fatal_exit();
+    }
+    many_report(set);
+    for (i=0; i<set->count; i++)
+        free(set->files[i].path);
+    free(set->files);
+}
+
+#endif

@@ -16,7 +16,7 @@
 .\" Revision 1.1  2026/08/29 16:30:16  dlr
 .\" Initial revision: rling(1) man page. Four processing modes with their memory tradeoffs, all 17 options including -v and -T, and the -M no-effect-outside--2 caveat.
 .\"
-.TH RLING 1 "2026-11-13" "rling 1.89" "Password Recovery"
+.TH RLING 1 "2026-12-02" "rling 1.89-shooter.2" "Password Recovery"
 .SH NAME
 rling \- remove, intersect, deduplicate and analyse line-oriented lists
 .SH SYNOPSIS
@@ -24,6 +24,19 @@ rling \- remove, intersect, deduplicate and analyse line-oriented lists
 .RI [ options ]
 .I input output
 .RI [ removefile " ...]"
+.PP
+.B rling
+.RB [ \-f ]
+.RB [ \-j
+.IR count ]
+.RB [ \-e
+.IR ext[,ext...] ]
+.B \-m
+.RI pattern " [pattern ...]"
+.PP
+.B rling
+.RI [ options ]
+.I file|directory|pattern
 .SH DESCRIPTION
 .B rling
 reads
@@ -65,6 +78,105 @@ With
 .B rling
 performs frequency analysis on the input rather than set arithmetic, and any
 additional files are matched against it.
+.SH "MANY-TO-MANY DEDUPLICATION"
+.B \-m
+or
+.B \-\-many-to-many
+treats all matched files as one input and rewrites each file in place.
+A single operand (file, directory, or pattern), or two wildcard operands, also
+select this mode automatically; quote the patterns
+on shells that expand them.
+Patterns form one union, not input and removal lists.
+Repeated paths are included only once.
+Matching directories, and directories given as operands, are processed
+recursively; linked directories (junctions and symlinks) are not followed.
+.PP
+.B \-e
+.I ext[,ext...]
+or
+.BI \-\-ext= ext
+processes only files whose names end in one of the listed extensions
+(case-insensitive, leading dot optional, repeatable; for example
+.BR "\-e txt,lst" ).
+Other files are ignored entirely.
+It implies
+.BR \-m .
+.PP
+Files are processed oldest first: by creation time on Windows and modification
+time elsewhere, with ties in lexical absolute-path order (case-insensitive on
+Windows).
+Each line is retained only at its first occurrence in the oldest file containing
+it. Line order within each file is preserved; a file may become empty.
+Rewritten files keep their original creation and modification times.
+Back up inputs before using this mode.
+.PP
+Inputs must be writable regular files, not linked files.
+Unmatched patterns are errors.
+Compressed inputs are reported as errors and left unchanged; the other files
+are still processed, the summary lists the skipped files, and the exit status is 2.
+The entire input set is read into memory and deduplicated with one shared index.
+If the estimated memory need exceeds
+.B \-M
+(default: half of physical RAM), disk-backed mode is used instead.
+Eight input files are read at a time by default, largest first; each reader
+starts the next file as soon as it finishes one.
+.B \-j number
+or
+.B \-\-file-jobs number
+selects between 1 and 256 concurrent readers; 1 reads sequentially.
+Concurrency does not change which duplicate is retained.
+Each phase shows a progress bar with files, bytes, rate and ETA;
+.B \-v
+prints one line per file instead.
+The same threads scan folders, check each input and stage results;
+files that lose no lines are not rewritten.
+The default hash mode and
+.B \-b
+are supported, together with
+.BR \-j ,
+.BR \-t ,
+.B \-p
+and
+.BR \-v .
+.BR \-n ,
+.BR \-c ,
+.BR \-q ,
+.BR \-s ,
+.BR \-L ,
+.BR \-l ,
+.B \-2
+and
+.B \-D
+are rejected.
+.PP
+Results are staged beside the originals before any replacement.
+Read or staging errors leave originals unchanged.
+Replacement is atomic per file, not across the entire set.
+If replacement fails partway through, earlier files have already been rewritten;
+remaining temporary results are retained and their paths are printed for recovery.
+.PP
+Adding
+.B \-f
+selects a disk-backed variant for file sets that do not fit in memory, with
+byte-identical results.
+Up to
+.B \-j
+files at a time (default eight) are streamed into up to 512 hash partitions in the
+.B \-T
+directory; up to eight
+.B \-t
+workers deduplicate each partition within the
+.B \-M
+budget (default half of physical RAM), splitting any partition that does not
+fit; and every file is then streamed again, one at a time, and replaced as soon
+as it is done.
+Files with nothing to change are not rewritten.
+Temporary space can reach about three times the input size.
+An interrupted run can simply be repeated to finish the set.
+.B \-b
+and
+.B \-p
+do not apply to this variant.
 .SH "COMPRESSED INPUT"
 .I input
 and every
@@ -205,10 +317,12 @@ Maximum memory, with an optional
 .B M
 or
 .B G
-suffix.  Only effective in
+suffix.  Effective in
 .B \-2
-mode; used in any other mode it reports the setting and then warns that it
-will do nothing.
+mode, where it sizes the I/O buffers, and in
+.B \-f
+many-to-many mode, where it is the total memory budget.  Used in any other
+mode it reports the setting and then warns that it will do nothing.
 .TP
 .BI \-T " path"
 Directory for temporary files, used by
@@ -241,15 +355,31 @@ append histogram
 .IP
 At least one valid flag is required.
 .TP
+.BR \-m ", " \-\-many\-to\-many
+Deduplicate all matched files in place as one set.  See
+.BR "MANY-TO-MANY DEDUPLICATION" .
+.TP
+.BI \-e " ext[,ext...]"
+Many-to-many: process only files with these extensions.  Implies
+.BR \-m .
+.TP
+.BI \-j " count"
+Files handled concurrently, 1 to 256, default 8: remove files are read in
+parallel, and in many-to-many mode the same number of threads scan folders,
+check, read, stage and replace files.
+.TP
 .B \-v
-Debug output.
+Verbose: section timings; in many-to-many mode, one line per file instead of progress bars.
+.TP
+.BR \-V ", " \-\-version
+Print the version and exit.
 .TP
 .B \-h, \-?
 Print the usage summary and exit.
 .SH "EXIT STATUS"
 0 on normal completion, 1 on a usage error, a missing file without
 .BR \-i ,
-or an allocation failure.  A total runtime line is printed to standard
+or an allocation failure.  In many-to-many mode, 2 when compressed inputs were skipped.  A total runtime line is printed to standard
 error on the way out.
 .SH EXAMPLES
 Deduplicate a concatenation, preserving first-seen order:
@@ -297,6 +427,22 @@ Length first, then alphabetical inside each length:
 .RS
 .nf
 rling \-s \-L words.txt sorted.txt
+.fi
+.RE
+.PP
+Deduplicate every .txt file under a folder tree, in place, 32 files at a time:
+.PP
+.RS
+.nf
+rling \-j 32 \-e txt /data/lists
+.fi
+.RE
+.PP
+The same for a set too large for memory:
+.PP
+.RS
+.nf
+rling \-f \-T /var/tmp \-e txt /data/lists
 .fi
 .RE
 .PP

@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #define _LARGEFILE64_SOURCE
 #define _FILE_OFFSET_BITS 64
 #include <unistd.h>
@@ -8,6 +11,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <string.h>
 #include <zlib.h>
@@ -22,6 +26,10 @@
 #include <lzma.h>
 #include <bzlib.h>
 #include <zstd.h>
+#ifdef _WIN32
+#include <io.h>
+#define ffs(value) __builtin_ffs((int)(value))
+#endif
 
 
 #include "yarn.h"
@@ -331,10 +339,10 @@ static void crd_close(CRD *c) {
  * Hash is the default mode, and usually the fastest.  In this mode, each
  * line is read and the XXHASH64 value is computed, and stored in a hash
  * table.  Duplicates are removed as the input file is processed.  The
- * hash table is automatically sized to the input data, but this can be
- * overridden with the -p option.  If an exact power-of-2 hash size is
- * requested with -p, then rling uses a shift-and-mask instead of modulo
- * method, which can boost speed even more.
+ * hash table is automatically sized to the next power of two for the input
+ * data, which permits shift-and-mask bucket selection instead of division.
+ * This can be overridden with the -p option; non-power-of-two sizes use
+ * modulo bucket selection.
  *
  * Binary search is selected with the -b option.  Binary search is
  * usually a bit slower than hash, but uses about half of the memory
@@ -398,9 +406,23 @@ extern int optopt;
 extern int opterr;
 extern int optreset;
 
- static char *Version = "$Header: /Users/dlr/src/mdfind/RCS/rling.c,v 1.89 2026/11/13 13:58:37 dlr Exp dlr $";
+#define RLING_VERSION "1.89-shooter.2"
+#define RLING_UPSTREAM_VERSION "1.89"
 /*
  * $Log: rling.c,v $
+ * Shooter release 1.89-shooter.2  2026/12/02
+ * Many-to-many mode: deduplicate a whole set of files in place, as if they
+ * were one file, keeping each line only in the oldest file (creation time on
+ * Windows) that contains it.  Selected by -m, by a single operand, or by two
+ * wildcard operands; folders are walked recursively without following links.
+ * -e filters by extension.  -f (or an automatic switch when the estimate
+ * exceeds -M, default half of RAM) uses a disk-backed partitioned variant with
+ * byte-identical results.  -j threads scan folders, check each file once,
+ * read inputs and stage/replace results; files that lose no lines are not
+ * rewritten.  Progress bars per phase (-v restores per-file lines), an end of
+ * run summary, compressed inputs skipped with exit status 2, and UTF-8/long
+ * path support on Windows through an embedded manifest.
+ *
  * Revision 1.89  2026/11/13 13:58:37  dlr
  * Transparent xz, bzip2 and zstd decompression of input and remove files. A streaming reader (crd_) detects the format from the first bytes and feeds them forward into the decoder, never seeking or reopening the input, so every format works on stdin, pipes and FIFOs as well as regular files; gzip and plain are unchanged. Files of several concatenated streams read as one list. A truncated or corrupt stream is fatal, not a silent short read. zip and 7z are not added, as they need random access. The mmap-staging and plain-versus-stream routing now recognise every compressed magic, not only gzip. Links liblzma, libbz2 and libzstd.
  *
@@ -450,6 +472,9 @@ extern int optreset;
  *
  * Note in the usage text that the -D duplicate stream contains the same lines
  * every run but its ORDER varies unless -t 1 is used.
+ * Shooter release 1.84-shooter.1  2026/09/01
+ * Large-file performance improvements, native Windows build fixes, and
+ * concurrent remove-file readers with configurable -j/--remove-jobs support.
  *
  * Revision 1.84  2026/07/03 05:52:30  dlr
  * Fix -q word field missing tab separator (regression from rev 1.76 issue #18 TAB rewrite): word field emitted no trailing separator, so -qwc header and rows ran Line and Count together and were unparseable. Add trailing tab to word field in header and data row, matching all other -q fields.
@@ -786,6 +811,8 @@ struct InHeap {
     struct Infiles *In;
 };
 
+struct RemoveFileTask;
+
 struct JOB {
     struct JOB *next;
     uint64_t start,end;
@@ -793,10 +820,26 @@ struct JOB {
     char *readbuf, *fn;
     struct WorkUnit *wu;
     struct LineInfo *readindex;
+    struct RemoveFileTask *remove_task;
     char *writeindex;
     FILE *fo;
     int writesize,func;
 } *Jobs;
+
+struct RemoveFileTask {
+    char *filename;
+    uint64_t matched;
+    int status;
+    int error_code;
+    char error_text[256];
+};
+
+#define REMOVE_FILE_OK 0
+#define REMOVE_FILE_SAME_INPUT 1
+#define REMOVE_FILE_DIRECTORY 2
+#define REMOVE_FILE_OPEN_ERROR 3
+#define REMOVE_FILE_READ_ERROR 4
+#define REMOVE_READ_CHUNK (4*1024*1024)
 
 
 #define JOB_COUNT 1
@@ -807,6 +850,7 @@ struct JOB {
 #define JOB_WRITEOUT 6
 #define JOB_FANAL 7
 #define JOB_FIXUP 8
+#define JOB_REMOVE_BUFFER 9
 #define JOB_DONE 99
 
 struct JOB *FreeHead, **FreeTail;
@@ -821,9 +865,11 @@ FILE *Dupe_fo;
 char *Dupe_fn;
 
 uint64_t Currem_global,Unique_global,Write_global, Occ_global;
+uint64_t RemoveMatched_global;
 uint64_t Maxdepth_global, Maxlen_global, Minlen_global;
 uint64_t Line_global, HashPrime, HashMask, HashSize;
 int Maxt, Workthread, ProcMode, LenMatch, IsSorted, DoAnalysis;
+int RemoveJobs = 8;
 
 char *Modes[] = {
 	"Hash (no switch, default mode)",
@@ -860,34 +906,6 @@ struct Memscale {
 {1024LL*1024L*1024L*1024L,1024L*1024L*1024L, "Gbytes"},
 {1024LL*1024L*1024L*1024L*1024L,1024LL*1024L*1024L*1024L,"Tbytes"}
 };
-
-struct Hashsizes {
-    uint64_t size,prime;
-} Hashsizes[] = {
-{2048,1543},
-{4096,3079},
-{8192,6151},
-{16384,12289},
-{32768,24593},
-{65536,49157},
-{131072,98317},
-{262144,196613},
-{524288,393241},
-{1048576,786433},
-{2097152,1572869},
-{4194304,3145739},
-{8388608,6291469},
-{16777216,12582917},
-{33554432,25165843},
-{67108864,50331653},
-{134217728,100663319},
-{268435456,201326611},
-{536870912,402653189},
-{1073741824,805306457},
-{2147483648L,1610612741L},
-{0,0}
-};
-
 
 struct Linelist {
     struct Linelist *next;
@@ -938,9 +956,7 @@ uint64_t *Common, *Bloom;
  * file read in.
  */
 uint64_t inline _MarkD(uint64_t *ptr, uint64_t val) {
-    uint64_t p = *ptr;
-    *ptr |= val;
-    return(p);
+    return __sync_fetch_and_or(ptr,val);
 }
 #define MarkDeleted(line) _MarkD((uint64_t *)&Sortlist[line],0x8000000000000000L)
 
@@ -986,6 +1002,43 @@ void fatal_exit(void) {
     wtime -= (double)inittime.tv_sec + (double)(inittime.tv_nsec) / 1000000000.0;
     fprintf(stderr, "Total runtime %.4f seconds\n", wtime);
     exit(1);
+}
+
+/*
+ * Grow or shrink a file without streaming zero-filled buffers through stdio.
+ * The -f sort index can be tens of gigabytes, so writing every byte merely to
+ * establish its length is needlessly expensive.  Both ftruncate() and
+ * _chsize_s() create the required logical extent directly.
+ */
+static int resize_file(FILE *file, uint64_t size) {
+    if (fflush(file) != 0)
+	return -1;
+    if (size > (uint64_t)INT64_MAX) {
+	errno = EFBIG;
+	return -1;
+    }
+#ifdef _WIN32
+    return _chsize_s(_fileno(file), size) == 0 ? 0 : -1;
+#else
+    return ftruncate(fileno(file), (off_t)size);
+#endif
+}
+
+static void *resize_mapping(void *mapping, uint64_t old_size,
+	uint64_t new_size, FILE *file) {
+    void *new_mapping;
+
+    if (resize_file(file,new_size) != 0)
+	return MAP_FAILED;
+#ifdef __linux__
+    new_mapping = mremap(mapping,old_size,new_size,MREMAP_MAYMOVE);
+#else
+    if (munmap(mapping,old_size) != 0)
+	return MAP_FAILED;
+    new_mapping = mmap(NULL,new_size,PROT_READ|PROT_WRITE,
+	MAP_FILE|MAP_SHARED,fileno(file),0L);
+#endif
+    return new_mapping;
 }
 
 /*
@@ -1447,6 +1500,8 @@ static uint64_t hash_line_strip_cr(const char *key, int64_t llen) {
     return hash;
 }
 
+static uint64_t remove_match_line(char *key, int ch);
+
 /*
  * procjob is the main processing thread function.  It runs as a separate
  * thread, and up to Maxt threads can be running simultaneously.
@@ -1664,12 +1719,13 @@ MDXALIGN void procjob(void *dummy) {
 			crc = XXH3_64bits(key,ch);
 			for (cur = HashLine[crc&HashMask];cur;cur = cur->next) {
 			    thisnum = cur - Linel;
-			    if (((((uint64_t)Sortlist[thisnum])&0x8000000000000000L) == 0) && comp2(key, &Sortlist[thisnum]) == 0) {
-				RC = (uint64_t)Sortlist[thisnum];
-				if (DoCommon)
-				    Commonset((RC&0x7fffffffffffffffL) - (uint64_t)Fileinmem);
-				MarkDeleted(thisnum);
-				rem++;
+			if (((((uint64_t)Sortlist[thisnum])&0x8000000000000000L) == 0) && comp2(key, &Sortlist[thisnum]) == 0) {
+				RC = MarkDeleted(thisnum);
+				if ((RC & UINT64_C(0x8000000000000000)) == 0) {
+				    if (DoCommon)
+					Commonset(RC - (uint64_t)Fileinmem);
+				    rem++;
+				}
 			    }
 			}
 		    }
@@ -1682,12 +1738,13 @@ MDXALIGN void procjob(void *dummy) {
 			crc = XXH3_64bits(key,ch);
 			for (cur = HashLine[crc%HashPrime];cur;cur = cur->next) {
 			    thisnum = cur - Linel;
-			    if (((((uint64_t)Sortlist[thisnum])&0x8000000000000000L) == 0) && comp2(key, &Sortlist[thisnum]) == 0) {
-				RC = (uint64_t)Sortlist[thisnum];
-				if (DoCommon)
-				    Commonset((RC&0x7fffffffffffffffL) - (uint64_t)Fileinmem);
-				MarkDeleted(thisnum);
-				rem++;
+			if (((((uint64_t)Sortlist[thisnum])&0x8000000000000000L) == 0) && comp2(key, &Sortlist[thisnum]) == 0) {
+				RC = MarkDeleted(thisnum);
+				if ((RC & UINT64_C(0x8000000000000000)) == 0) {
+				    if (DoCommon)
+					Commonset(RC - (uint64_t)Fileinmem);
+				    rem++;
+				}
 			    }
 			}
 		    }
@@ -1702,6 +1759,34 @@ MDXALIGN void procjob(void *dummy) {
 		    possess(ReadBuf1);
 		    twist(ReadBuf1,BY, -1);
 		}
+		break;
+
+	    case JOB_REMOVE_BUFFER:
+		rem = 0;
+		key = job->readbuf;
+		eol = job->readbuf + job->end;
+		while (key < eol) {
+		    char *line_end = memchr(key,'\n',eol-key);
+		    size_t line_len;
+		    if (!line_end)
+			line_end = eol;
+		    line_len = line_end-key;
+		    if (line_len < MAXLINE) {
+			if (line_len && key[line_len-1] == '\r') {
+			    key[line_len-1] = '\n';
+			    line_len--;
+			}
+			rem += remove_match_line(key,(int)line_len);
+		    }
+		    key = line_end < eol ? line_end+1 : eol;
+		}
+		if (rem) {
+		    __sync_add_and_fetch(&job->remove_task->matched,rem);
+		    __sync_add_and_fetch(&RemoveMatched_global,rem);
+		}
+		free(job->readbuf);
+		job->readbuf = NULL;
+		job->remove_task = NULL;
 		break;
 
 	    case JOB_GENHASH:
@@ -2208,6 +2293,214 @@ unsigned int cacheline(CRD *fi,char **mybuf,struct LineInfo **myindex) {
     }
     Cacheindex ^= 1;
     return(Linecount);
+}
+
+
+/*
+ * Atomically match one remove-file line against the input index.  Several
+ * remove files can contain the same line, so the deleted bit must be claimed
+ * with an atomic fetch-and-or before the match is counted.
+ */
+static uint64_t remove_match_line(char *key, int ch) {
+    struct Linelist *cur;
+    char **sorted;
+    uint64_t crc, index, RC, rem = 0;
+
+    if (ProcMode == 0) {
+	crc = hash_line_strip_cr(key,ch);
+	index = HashMask ? (crc & HashMask) : (crc % HashPrime);
+	for (cur = HashLine[index]; cur; cur = cur->next) {
+	    uint64_t thisnum = cur - Linel;
+	    if ((((uint64_t)Sortlist[thisnum]) &
+		    UINT64_C(0x8000000000000000)) == 0 &&
+		    comp2(key,&Sortlist[thisnum]) == 0) {
+		RC = MarkDeleted(thisnum);
+		if ((RC & UINT64_C(0x8000000000000000)) == 0) {
+		    if (DoCommon)
+			Commonset(RC-(uint64_t)Fileinmem);
+		    rem++;
+		}
+	    }
+	}
+	return rem;
+    }
+
+    sorted = bsearch(key,Sortlist,Line_global,sizeof(char **),comp2);
+    if (sorted) {
+	index = sorted - Sortlist;
+	for (;;) {
+	    if (comp2(key,&Sortlist[index]) != 0)
+		break;
+	    RC = MarkDeleted(index);
+	    if ((RC & UINT64_C(0x8000000000000000)) == 0) {
+		if (DoCommon)
+		    Commonset(RC-(uint64_t)Fileinmem);
+		rem++;
+	    }
+	    if (index == 0)
+		break;
+	    index--;
+	}
+	for (index = (sorted - Sortlist) + 1; index < Line_global; index++) {
+	    if (comp2(key,&Sortlist[index]) != 0)
+		break;
+	    RC = MarkDeleted(index);
+	    if ((RC & UINT64_C(0x8000000000000000)) == 0) {
+		if (DoCommon)
+		    Commonset(RC-(uint64_t)Fileinmem);
+		rem++;
+	    }
+	}
+    }
+    return rem;
+}
+
+
+static int queue_remove_buffer(struct RemoveFileTask *task,
+	char *buffer, size_t size) {
+    struct JOB *job;
+
+    possess(FreeWaiting);
+    wait_for(FreeWaiting,NOT_TO_BE,0);
+    job = FreeHead;
+    FreeHead = job->next;
+    if (FreeHead == NULL)
+	FreeTail = &FreeHead;
+    twist(FreeWaiting,BY,-1);
+    job->next = NULL;
+    job->func = JOB_REMOVE_BUFFER;
+    job->start = 0;
+    job->end = size;
+    job->readbuf = buffer;
+    job->remove_task = task;
+    possess(WorkWaiting);
+    *WorkTail = job;
+    WorkTail = &(job->next);
+    twist(WorkWaiting,BY,+1);
+    return 0;
+}
+
+
+/* Stream one remove file and feed complete-line blocks to the CPU workers. */
+static void remove_file_worker(void *payload) {
+    struct RemoveFileTask *task = payload;
+    CRD *fi;
+    char *pending = NULL;
+    size_t pending_len = 0, pending_capacity = REMOVE_READ_CHUNK+1;
+    int discard_line = 0, read_count = 0;
+
+    if (strcmp(task->filename,"stdin") == 0) {
+	fi = crd_dopen(dup(0));
+#ifdef _WIN32
+	setmode(0,O_BINARY);
+#endif
+    } else
+	fi = crd_open(task->filename);
+    if (!fi) {
+	task->status = REMOVE_FILE_OPEN_ERROR;
+	task->error_code = errno;
+	return;
+    }
+
+    pending = malloc(pending_capacity);
+    if (!pending) {
+	task->status = REMOVE_FILE_READ_ERROR;
+	task->error_code = ENOMEM;
+	snprintf(task->error_text,sizeof(task->error_text),
+	    "not enough memory for remove-file read buffer");
+	crd_close(fi);
+	return;
+    }
+
+    while (__sync_fetch_and_add(&RemoveMatched_global,0) < Unique_global) {
+	char *first_eol, *last_eol;
+	size_t tail_len, needed;
+
+	needed = pending_len + REMOVE_READ_CHUNK + 1;
+	if (needed > pending_capacity) {
+	    char *larger;
+	    size_t new_capacity = pending_capacity;
+	    while (new_capacity < needed)
+		new_capacity += new_capacity >> 1;
+	    larger = realloc(pending,new_capacity);
+	    if (!larger) {
+		task->status = REMOVE_FILE_READ_ERROR;
+		task->error_code = ENOMEM;
+		snprintf(task->error_text,sizeof(task->error_text),
+		    "not enough memory for a long remove-file line");
+		goto done;
+	    }
+	    pending = larger;
+	    pending_capacity = new_capacity;
+	}
+
+	read_count = crd_read(fi,pending+pending_len,REMOVE_READ_CHUNK);
+	if (read_count <= 0)
+	    break;
+	pending_len += (size_t)read_count;
+
+	if (discard_line) {
+	    first_eol = memchr(pending,'\n',pending_len);
+	    if (!first_eol) {
+		pending_len = 0;
+		continue;
+	    }
+	    tail_len = pending_len-(size_t)(first_eol+1-pending);
+	    memmove(pending,first_eol+1,tail_len);
+	    pending_len = tail_len;
+	    discard_line = 0;
+	}
+
+	last_eol = NULL;
+	if (pending_len) {
+	    char *scan = pending+pending_len;
+	    while (scan > pending) {
+		if (*--scan == '\n') {
+		    last_eol = scan;
+		    break;
+		}
+	    }
+	}
+	if (last_eol) {
+	    size_t complete_len = (size_t)(last_eol+1-pending);
+	    char *next_buffer;
+	    size_t next_capacity;
+
+	    tail_len = pending_len-complete_len;
+	    next_capacity = tail_len + REMOVE_READ_CHUNK + 1;
+	    if (next_capacity < REMOVE_READ_CHUNK+1)
+		next_capacity = REMOVE_READ_CHUNK+1;
+	    next_buffer = malloc(next_capacity);
+	    if (!next_buffer) {
+		task->status = REMOVE_FILE_READ_ERROR;
+		task->error_code = ENOMEM;
+		snprintf(task->error_text,sizeof(task->error_text),
+		    "not enough memory for remove-file read buffer");
+		goto done;
+	    }
+	    if (tail_len)
+		memcpy(next_buffer,pending+complete_len,tail_len);
+	    queue_remove_buffer(task,pending,complete_len);
+	    pending = next_buffer;
+	    pending_len = tail_len;
+	    pending_capacity = next_capacity;
+	} else if (pending_len >= MAXLINE) {
+	    /* Preserve the historical maximum remove-line size. */
+	    pending_len = 0;
+	    discard_line = 1;
+	}
+    }
+
+    if (!discard_line && pending_len &&
+	    __sync_fetch_and_add(&RemoveMatched_global,0) < Unique_global) {
+	pending[pending_len++] = '\n';
+	queue_remove_buffer(task,pending,pending_len);
+	pending = NULL;
+    }
+
+done:
+    free(pending);
+    crd_close(fi);
 }
 
 
@@ -2746,6 +3039,23 @@ void writeanal(FILE *fo, char *fn, char *qopts, uint64_t Line)
  * But it's pretty fast.
  */
 
+#include "rling_many.h"
+#include "rling_many_disk.h"
+
+/* Mirrors the in-memory estimate printed after counting lines. */
+static uint64_t many_memory_need(uint64_t bytes, uint64_t lines, int mode) {
+    uint64_t need = MAXCHUNK + MAXLINEPERCHUNK*2*sizeof(struct LineInfo) + 48 +
+		    bytes + lines * sizeof(char **);
+    if (mode == 0) {
+	uint64_t hash = 1024;
+	while (hash < lines && hash <= (UINT64_MAX >> 1))
+	    hash <<= 1;
+	need += hash * sizeof(struct Linelist *) + lines * sizeof(struct Linelist) +
+		((lines + 64) / 64) * sizeof(uint64_t);
+    }
+    return need;
+}
+
 int main(int argc, char **argv) {
     struct timespec starttime,curtime;
     double wtime;
@@ -2760,22 +3070,37 @@ int main(int argc, char **argv) {
     struct LineInfo *readindex;
     CRD *fin, *fi;
     FILE *fo, *vmfile;
-    uint64_t crc, memsize, memscale;
-    off_t filesize, readsize;
-    int HashOpt=0;
+    uint64_t crc, memsize, memscale, filecapacity, input_map_size=0;
+    uint64_t filesize;
+    int readsize, input_mapping_active=0;
+    uint64_t HashOpt=0;
     struct JOB *job;
     struct WorkUnit *wu, *wulast;
     struct stat sb1;
     char *linein, *newline, **sorted, *thisline, *eol;
     char DBNAME[MDXMAXPATHLEN*2],DBOUT[MDXMAXPATHLEN*2];
     char *qopts;
+    int ManyMode = 0, MaxMemSet = 0;
+    uint64_t ManyMemCap = 0;
+    struct ManyFiles many = {0};
+    char *many_args[] = {"many-to-many inputs","matched files"};
 #ifndef _AIX
     struct option longopt[] = {
+	{"remove-jobs",required_argument,NULL,'j'},
+	{"file-jobs",required_argument,NULL,'j'},
+	{"version",no_argument,NULL,'V'},
+	{"many-to-many",no_argument,NULL,'m'},
+	{"ext",required_argument,NULL,'e'},
 	{NULL,0,NULL,0}
     };
 #endif
     struct stat statb;
 
+#ifdef _WIN32
+    /* The embedded manifest makes the process code page UTF-8; match the console. */
+    if (GetACP() == CP_UTF8)
+	SetConsoleOutputCP(CP_UTF8);
+#endif
     qopts = NULL;
     MaxMem = MAXCHUNK;
     Dupe_fo = NULL;
@@ -2796,20 +3121,23 @@ int main(int argc, char **argv) {
     current_utc_time(&starttime);
     current_utc_time(&inittime);
 #ifdef _AIX
-    while ((ch = getopt(argc, argv, "?2hbsfLicdnvq:t:p:l:D:T:M:")) != -1) {
+    while ((ch = getopt(argc, argv, "?2hbsfLicdnvVme:j:q:t:p:l:D:T:M:")) != -1) {
 #else
-    while ((ch = getopt_long(argc, argv, "?2hbsfLicdnvq:t:p:l:D:T:M:",longopt,NULL)) != -1) {
+    while ((ch = getopt_long(argc, argv, "?2hbsfLicdnvVme:j:q:t:p:l:D:T:M:",longopt,NULL)) != -1) {
 #endif
 	switch(ch) {
 	    case '?':
 	    case 'h':
 errexit:
-		linein = Version;
-		while (*linein++ != ' ');
-		while (*linein++ != ' ');
-		fprintf(stderr,"rling version: %s\n\n",linein);
+		fprintf(stderr,"rling version: %s (upstream %s)\n\n",
+		    RLING_VERSION,RLING_UPSTREAM_VERSION);
 		fprintf(stderr,"rling - remove matching lines from a file\n");
 		fprintf(stderr,"rling input output [remfil1 remfile2 ...]\n\n");
+		fprintf(stderr,"rling -m pattern [pattern ...]  (deduplicate matched files in place)\n");
+		fprintf(stderr,"A single operand, or two wildcard operands, also select many-to-many mode.\n");
+		fprintf(stderr,"Add -f when the files do not fit in memory (disk-backed, uses -M and -T).\n\n");
+		fprintf(stderr,"\t-m, --many-to-many\tKeep each line only once across all matched files\n");
+		fprintf(stderr,"\t-e ext[,ext]\tMany-to-many: only process files with these extensions\n\t\t\t(repeatable, case-insensitive; implies -m), e.g. -e txt,lst\n");
 		fprintf(stderr,"\t-i\t\tIgnore any error/missing files on remove list\n");
 		fprintf(stderr,"\t-d\t\tRemoves duplicate lines from input (on by default)\n");
 		fprintf(stderr,"\t-D file\t\tWrite duplicates to file\n");
@@ -2817,19 +3145,37 @@ errexit:
 		fprintf(stderr,"\t-n\t\tDo not remove duplicate lines from input\n");
 		fprintf(stderr,"\t-c\t\tOutput lines common to input and remove files\n");
 		fprintf(stderr,"\t-s\t\tSort output. Default is input order.\n\t\t\tThis will make the -b and -f options substantially faster\n");
+		fprintf(stderr,"\t-L\t\tOrder output by line length (bytes), shortest first\n");
 		fprintf(stderr,"\t-t number\tNumber of threads to use\n");
-		fprintf(stderr,"\t-p prime\tForce size of hash table\n");
+		fprintf(stderr,"\t-j number\tFiles to handle concurrently (default: 8, max: 256):\n\t\t\tremove files, or in many-to-many mode the threads that\n\t\t\tscan folders, check, read, write and replace files\n");
+		fprintf(stderr,"\t-p size\tForce size of hash table\n");
 		fprintf(stderr,"\t-b\t\tUse binary search vs hash (slower, but less memory)\n");
 		fprintf(stderr,"\t-2\t\tUse rli2 mode - all files must be sorted. Low mem usage.\n");
-		fprintf(stderr,"\t-f\t\tUse files instead of memory (slower, but small memory)\n");
+		fprintf(stderr,"\t-f\t\tUse files instead of memory (slower, but small memory);\n\t\t\twith many-to-many, the disk-backed partitioned mode\n");
 		fprintf(stderr,"\t-l [len]\t\tLimit all matching to a specific length.\n");
-		fprintf(stderr,"\t-M memsize\tMaximum memory to use for -f mode\n");
+		fprintf(stderr,"\t-M memsize\tI/O buffer memory for -2 mode;\n\t\t\tmemory limit for many-to-many (default: half of RAM;\n\t\t\tabove it, -f is used automatically)\n");
 		fprintf(stderr,"\t-T path\t\tDirectory to store temp files in\n");
 		fprintf(stderr,"\t-q [cahwl]\tDo frequency analysis on input\n\t\t\ta - all output, c - count, l - length, w - word,\n\t\t\ts - running statistics, h - append histogram\n");
 		fprintf(stderr,"\t\t\tAdditional files will be matched against input files\n");
+		fprintf(stderr,"\t-v\t\tVerbose: section timings; in many-to-many mode one\n\t\t\tline per file instead of progress bars\n");
 		fprintf(stderr,"\t-h\t\tThis help\n");
+		fprintf(stderr,"\t-V, --version\tDisplay this build's version\n");
 		fprintf(stderr,"\n\tstdin and stdout can be used in the place of any filename\n");
 		fatal_exit();
+		break;
+
+	    case 'V':
+		printf("rling %s (based on upstream %s)\n",
+		    RLING_VERSION,RLING_UPSTREAM_VERSION);
+		return 0;
+
+	    case 'm':
+		ManyMode = 1;
+		break;
+
+	    case 'e':
+		many_add_extensions(optarg);
+		ManyMode = 1;
 		break;
 
 	    case 'b':
@@ -2897,12 +3243,32 @@ errexit:
 		break;
 
 	    case 'p':
-		HashOpt = atoi(optarg);
-		if (HashOpt <= 0) {
-		    fprintf(stderr,"Hash prime must be positive value\n");
+		{
+		    char *endptr;
+		    errno = 0;
+		    HashOpt = strtoull(optarg, &endptr, 10);
+		    if (errno || optarg[0] == '-' || endptr == optarg ||
+			*endptr != '\0' || HashOpt == 0) {
+		    fprintf(stderr,"Hash size must be a positive integer\n");
 		    fatal_exit();
+		    }
 		}
 	        break;
+
+	    case 'j':
+		{
+		    char *endptr;
+		    long requested;
+		    errno = 0;
+		    requested = strtol(optarg,&endptr,10);
+		    if (errno || endptr == optarg || *endptr != '\0' ||
+			requested < 1 || requested > 256) {
+			fprintf(stderr,"File-read concurrency must be between 1 and 256\n");
+			fatal_exit();
+		    }
+		    RemoveJobs = (int)requested;
+		}
+		break;
 
 	    case 'M':
 	    	RC = atol(optarg);
@@ -2929,9 +3295,8 @@ errexit:
 		    fprintf(stderr,"%"PRIu64" bytes isn't going to be very effective\nTry using more than 64k\n",RC);
 		}
 		fprintf(stderr,"Memory for cache set to %"PRIu64" bytes (was %"PRIu64")\n",RC,MaxMem);
-		if (ProcMode != 3)
-		    fprintf(stderr,"   - but this will have no effect, unless -2 is in use\n");
 		MaxMem = RC;
+		MaxMemSet = 1;
 		linein = malloc(MaxMem);
 		if (!linein) {
 		    fprintf(stderr,"but allocation for that much failed.  Try using a smaller amount\n");
@@ -2942,12 +3307,7 @@ errexit:
 
 
 	    case 'D':
-	        Dupe_fo = fopen(optarg,"wb");
-		if (!Dupe_fo) {
-		    fprintf(stderr,"Could not open output file for duplicate lines\n");
-		    perror(optarg);
-		    fatal_exit();
-		}
+		free(Dupe_fn);
 		Dupe_fn = strdup(optarg);
 		break;
 
@@ -2970,11 +3330,52 @@ errexit:
 		break;
 	    case 'v':
 		DoDebug = 1;
+		ManyVerbose = 1;
 		break;
 	}
     }
     argc -= optind;
     argv += optind;
+
+    if (argc == 2 && strpbrk(argv[0],"*?") && strpbrk(argv[1],"*?"))
+	ManyMode = 1;
+    /* One operand cannot be input plus output, so it is the in-place target. */
+    if (argc == 1 && strcmp(argv[0],"stdin") && strcmp(argv[0],"stdout"))
+	ManyMode = 1;
+    if (MaxMemSet && ProcMode != 3 && !ManyMode)
+	fprintf(stderr,"   - but -M has no effect, unless -2 or many-to-many mode is in use\n");
+    if (ManyMode) {
+	if (!argc || !Dedupe || DoCommon || DoAnalysis || SortOut || SortLen ||
+	    LenMatch || ProcMode > 2 || Dupe_fn) {
+	    fprintf(stderr,"Many-to-many mode needs file patterns and supports only default deduplication,\n"
+			   "-b, or -f (disk-backed, with -M/-T), with -j/-t/-p/-v.\n"
+			   "It cannot use -n/-c/-q/-s/-L/-l/-2/-D.\n");
+	    fatal_exit();
+	}
+	many_collect(&many,argc,argv,RemoveJobs);
+	ManyMemCap = MaxMemSet ? MaxMem : md_physical_memory() / 2;
+	if (ProcMode != 2) {
+	    uint64_t bytes = 0, lines = many_estimate_lines(&many), need;
+	    size_t i;
+	    for (i=0; i<many.count; i++)
+		bytes += (uint64_t)many.files[i].original.st_size + 1;
+	    need = many_memory_need(bytes,lines,ProcMode);
+	    fprintf(stderr,"In-memory many-to-many needs about %s bytes",commify(need));
+	    fprintf(stderr," for ~%s lines",commify(lines));
+	    fprintf(stderr," (limit %s bytes",commify(ManyMemCap));
+	    fprintf(stderr,"%s)\n",MaxMemSet ? " from -M" : ", half of RAM; raise with -M");
+	    if (need > ManyMemCap) {
+		fprintf(stderr,"That exceeds the limit; switching to disk-backed mode (-f)\n");
+		ProcMode = 2;
+	    }
+	}
+	if (ProcMode == 2) {
+	    many_disk(&many,ManyMemCap,Maxt,RemoveJobs,DoDebug);
+	    goto finalexit;
+	}
+	argc = 2;
+	argv = many_args;
+    }
 
 #ifdef _WIN32
     /* Expand wildcard patterns in remove-file arguments (index 2+) */
@@ -2991,6 +3392,15 @@ errexit:
     if (argc < 2) {
         fprintf(stderr,"Need at least an input and an output file to process.\n");
 	goto errexit;
+    }
+
+    if (Dupe_fn) {
+	Dupe_fo = fopen(Dupe_fn,"wb");
+	if (!Dupe_fo) {
+	    fprintf(stderr,"Could not open output file for duplicate lines\n");
+	    perror(Dupe_fn);
+	    fatal_exit();
+	}
     }
 
     if (LenMatch && ProcMode == 0) {
@@ -3084,6 +3494,11 @@ errexit:
     }
 
 
+    if (ManyMode) {
+	filesize = many_read(&many,RemoveJobs);
+	Line = 0;
+	fin = NULL;
+    } else {
     if (strcmp(argv[0],"stdin") == 0) {
 	fin = crd_dopen(dup(0));
 #ifdef _WIN32
@@ -3168,13 +3583,29 @@ errexit:
 		fatal_exit();
 	    }
 	}
-	filesize = Filesize = statb.st_size;
-#ifdef MAP_POPULATE
-	Fileinmem = mmap (NULL,Filesize+4096,PROT_READ,MAP_FILE+MAP_PRIVATE+MAP_POPULATE,fileno(mmap_fi),0L);
+	if (statb.st_size < 0) {
+	    fprintf(stderr,"Input file reported a negative size\n");
+	    fatal_exit();
+	}
+	filesize = Filesize = (uint64_t)statb.st_size;
+#ifdef _WIN32
+	/* A read-only Windows file mapping cannot extend past end-of-file. */
+	input_map_size = Filesize;
 #else
-	Fileinmem = mmap (NULL,Filesize+4096,PROT_READ,MAP_FILE+MAP_PRIVATE,fileno(mmap_fi),0L);
+	input_map_size = Filesize + 4096;
 #endif
-	if (Fileinmem == (char *)-1L) {
+	if (input_map_size == 0) {
+	    Fileinmem = calloc(1,1);
+	} else {
+#ifdef MAP_POPULATE
+	    Fileinmem = mmap (NULL,input_map_size,PROT_READ,MAP_FILE+MAP_PRIVATE+MAP_POPULATE,fileno(mmap_fi),0L);
+#else
+	    Fileinmem = mmap (NULL,input_map_size,PROT_READ,MAP_FILE+MAP_PRIVATE,fileno(mmap_fi),0L);
+#endif
+	    if (Fileinmem != (char *)MAP_FAILED)
+		input_mapping_active = 1;
+	}
+	if (Fileinmem == NULL || Fileinmem == (char *)MAP_FAILED) {
 	    fprintf(stderr,"Cannot mmap \"%s\".\n",argv[0]);
 	    perror(argv[0]);
 	    fatal_exit();
@@ -3203,8 +3634,13 @@ errexit:
 	    }
 	}
 	if (is_plain_regular) {
-	    filesize = statb.st_size;
-	    Fileinmem = malloc(filesize + 16);
+	    if (statb.st_size < 0 || (uint64_t)statb.st_size > SIZE_MAX - 16) {
+		fprintf(stderr,"Input file is too large for this system\n");
+		fatal_exit();
+	    }
+	    filesize = (uint64_t)statb.st_size;
+	    filecapacity = filesize + 16;
+	    Fileinmem = malloc(filecapacity);
 	    if (!Fileinmem) {
 	        fprintf(stderr,"File \"%s\" claimed to be a regular file of size %"PRIu64"\nbut not enough memory was available.  Make more memory available, or check file.\n",argv[0],filesize);
 		exit (1);
@@ -3224,7 +3660,7 @@ errexit:
 			}
 			break;
 		    }
-		    totalread += readsize;
+		    totalread += (uint64_t)readsize;
 		    progress = (int)((totalread * 100) / filesize);
 		    if (progress != lastp) {
 			lastp = progress;
@@ -3235,24 +3671,44 @@ errexit:
 		    filesize = totalread;
 	    }
 	} else {
-	    /* Gzip, pipe, or stdin — unknown decompressed size, use realloc path */
-	    Fileinmem = malloc(MAXCHUNK + 16);
+	    /* Gzip, pipe, or stdin — unknown decompressed size.  Grow the buffer
+	     * geometrically so a 20-50 GB stream does not require hundreds of
+	     * reallocations (and potentially copy the accumulated input each time). */
+	    filecapacity = MAXCHUNK + 16;
+	    Fileinmem = malloc(filecapacity);
 	    filesize = 0;
 	}
 	Line = 0;
 
-	while (!crd_eof(fin)) {
+	while (!is_plain_regular && !crd_eof(fin)) {
+	    if (filecapacity - filesize < MAXCHUNK) {
+		uint64_t needed, newcapacity;
+		char *newbuffer;
+
+		if (filesize > (uint64_t)SIZE_MAX - MAXCHUNK - 16) {
+		    fprintf(stderr,"Input is too large for this system\n");
+		    fatal_exit();
+		}
+		needed = filesize + MAXCHUNK + 16;
+		newcapacity = filecapacity + (filecapacity >> 1);
+		if (newcapacity < filecapacity || newcapacity < needed)
+		    newcapacity = needed;
+		if (newcapacity > SIZE_MAX)
+		    newcapacity = SIZE_MAX;
+		newbuffer = realloc(Fileinmem,(size_t)newcapacity);
+		if (!newbuffer) {
+		    fprintf(stderr,"Can't grow input buffer from %"PRIu64" to %"PRIu64" bytes\n",filecapacity,newcapacity);
+		    fprintf(stderr,"Read %"PRIu64" bytes before running out of memory\n",filesize);
+		    fatal_exit();
+		}
+		Fileinmem = newbuffer;
+		filecapacity = newcapacity;
+	    }
 	    readsize = crd_read(fin,&Fileinmem[filesize],MAXCHUNK);
 	    if (readsize <= 0) {
 		if (crd_eof(fin) || readsize <0) break;
 	    }
-	    filesize += readsize;
-	    Fileinmem = realloc(Fileinmem,filesize + MAXCHUNK + 16);
-	    if (!Fileinmem) {
-		fprintf(stderr,"Can't get %"PRIu64" more bytes for read buffer\n",(uint64_t)MAXCHUNK);
-		fprintf(stderr,"This means that part (%"PRIu64" bytes) of the input file\nread ok, but that's not the end of the file.\nMake more memory available, or decrease the size of the input file\n",filesize);
-		fatal_exit();
-	    }
+	    filesize += (uint64_t)readsize;
 	}
 	current_utc_time(&curtime);
 	wtime = (double) curtime.tv_sec + (double) (curtime.tv_nsec) / 1000000000.0;
@@ -3260,7 +3716,7 @@ errexit:
 	fprintf(stderr,"   %"PRIu64" bytes total in %.4f seconds\n",filesize,wtime);
 	current_utc_time(&starttime);
 
-	Fileinmem = realloc(Fileinmem,filesize + 16);
+	Fileinmem = realloc(Fileinmem,(size_t)filesize + 16);
 	if (!Fileinmem) {
 	    fprintf(stderr,"Could not shrink memory buffer\n");
 	    fprintf(stderr,"Probably a bug in the program\n");
@@ -3271,6 +3727,7 @@ errexit:
 	Fileinmem[filesize] = '\n';
 	Fileend = &Fileinmem[filesize];
 	Filesize = filesize;
+    }
     }
     fprintf(stderr,"Counting lines...    ");fflush(stderr);
 
@@ -3294,13 +3751,12 @@ errexit:
 	
 	Sortlist = NULL;
 	RC = (Estline +16) * sizeof(char *);
-	while (RC > 0) {
-	    x = (RC > MAXCHUNK) ? MAXCHUNK : RC;
-	    RC -= x;
-	    fwrite(Readbuf,x,1,vmfile);
+	if (resize_file(vmfile, RC) != 0) {
+	    fprintf(stderr,"Cannot size virtual memory file %s to %"PRIu64" bytes\n",DBNAME,RC);
+	    perror(DBNAME);
+	    fatal_exit();
 	}
-	fflush(vmfile);
-	Sortlist = mmap(NULL,sizeof(char*)*(Estline+16),PROT_READ|PROT_WRITE,MAP_FILE|MAP_SHARED,fileno(vmfile),0L);
+	Sortlist = mmap(NULL,RC,PROT_READ|PROT_WRITE,MAP_FILE|MAP_SHARED,fileno(vmfile),0L);
 	if (Sortlist == (char **)-1L) Sortlist = NULL;
     } else {
 	Sortlist = calloc(Estline,sizeof(char *));
@@ -3326,19 +3782,14 @@ errexit:
 			RC = Estline + wu->count;
 		    if (RC < (Line+wu->count)) RC = Line+wu->count;
 		    if (ProcMode == 2) {
-			newline = NULL;
-			y = ((RC - Estline)+16) * sizeof(char *);
-			while (y > 0) {
-			    x = (y > MAXCHUNK) ? MAXCHUNK : y;
-			    fwrite(Readbuf,x,1,vmfile);
-			    y -= x;
+			uint64_t old_map_size = (Estline+16) * sizeof(char *);
+			uint64_t new_map_size = (RC+16) * sizeof(char *);
+			Sortlist = resize_mapping(Sortlist,old_map_size,new_map_size,vmfile);
+			if (Sortlist == (char **)MAP_FAILED) {
+			    fprintf(stderr,"Could not expand virtual memory sort list to %"PRIu64" bytes\n",new_map_size);
+			    perror(DBNAME);
+			    fatal_exit();
 			}
-			fflush(vmfile);
-			for (x = Estline+16; x < RC+16; x++)
-			    fwrite(&newline,8,1,vmfile);
-			fflush(vmfile);
-			Sortlist = mmap(Sortlist,sizeof(char*)*(RC+16),PROT_READ|PROT_WRITE,MAP_FILE|MAP_SHARED,fileno(vmfile),0L);
-			if (Sortlist == (char **) -1L) Sortlist = NULL;
 		    } else {
 			Sortlist = realloc(Sortlist,(RC+16) * sizeof(char *));
 		    }
@@ -3420,7 +3871,7 @@ errexit:
     }
     RC = (uint64_t)&Fileinmem[0];
     RC |= (uint64_t)&Fileinmem[filesize];
-    Hidebit = (RC & (1LL<<63)) ? 0 : 1;
+    Hidebit = (RC & (UINT64_C(1)<<63)) ? 0 : 1;
     if (Hidebit == 0) {
 	fprintf(stderr,"Can't hide the bit\n");
 	fatal_exit();
@@ -3436,29 +3887,35 @@ errexit:
 	memsize += Line * sizeof(struct Freq);
 
     if (ProcMode == 0) {
-	HashSize = HashMask = 0;
-	HashPrime = 513;
-	for (x=0; Hashsizes[x].size != 0; x++) {
-	    HashPrime = Hashsizes[x].prime;
-	    if ((Line*2) < Hashsizes[x].size) break;
+	HashSize = 1024;
+	while (HashSize < Line && HashSize <= (UINT64_MAX >> 1))
+	    HashSize <<= 1;
+	if (HashSize < Line || HashSize > SIZE_MAX / sizeof(struct Linelist *)) {
+	    fprintf(stderr,"Input has too many lines for an in-memory hash table\n");
+	    fatal_exit();
 	}
-	fprintf(stderr,"Optimal HashPrime is %"PRIu64" ",HashPrime);
-	HashSize = HashPrime;
+	HashMask = HashSize - 1;
+	HashPrime = 0;
+	fprintf(stderr,"Automatic power-of-two hash size is %"PRIu64" ",HashSize);
 	if (HashOpt) {
-	    fprintf(stderr,"but user requested %d",HashOpt);
+	    fprintf(stderr,"but user requested %"PRIu64,HashOpt);
 	    HashPrime = HashOpt;
 	    HashSize = HashPrime;
-	    for (work=1024; work && work != HashOpt; work *= 2);
-	    if (work == HashOpt) {
-		HashMask = work -1;
-		HashSize = work;
+	    if (HashOpt > 1 && (HashOpt & (HashOpt - 1)) == 0) {
+		HashMask = HashOpt - 1;
+		HashSize = HashOpt;
 		HashPrime = 0;
 		fprintf(stderr,"\nRequested value is a power-of-two, HashMask=%"PRIu64"x",HashMask);
-	    }
+	    } else
+		HashMask = 0;
+	}
+	if (HashSize > SIZE_MAX / sizeof(struct Linelist *)) {
+	    fprintf(stderr,"Requested hash table is too large for this system\n");
+	    fatal_exit();
 	}
 	fprintf(stderr,"\n");
 
-	memsize += sizeof(struct LineList *)*HashSize +
+	memsize += sizeof(struct Linelist *)*HashSize +
 		  (Line*sizeof(struct Linelist));
 	if (Dedupe)
 	    memsize += ((Line+64)/64)*sizeof(uint64_t);
@@ -3471,6 +3928,19 @@ errexit:
     fprintf(stderr,"Estimated memory required: %s (%.02f%s)\n",
 	 commify(memsize),(double)memsize/Memscale[x].scale,
 	 Memscale[x].name);
+
+    /* Backstop for a poor pre-read line estimate: the exact need is known now,
+       before the index is allocated. */
+    if (ManyMode && memsize > ManyMemCap) {
+	fprintf(stderr,"That exceeds the many-to-many memory limit of %s bytes; ",commify(ManyMemCap));
+	fprintf(stderr,"switching to disk-backed mode (-f)\n");
+	free(Sortlist);
+	Sortlist = NULL;
+	free(Fileinmem);
+	Fileinmem = NULL;
+	many_disk(&many,ManyMemCap,Maxt,RemoveJobs,DoDebug);
+	goto finalexit;
+    }
 
 
     switch (ProcMode) {
@@ -3663,6 +4133,8 @@ errexit:
 	else
 	    fprintf(stderr,"Removing records from \"%s\" when found in other files ...\n",argv[0]);
     }
+    RemoveMatched_global = 0;
+    if (RemoveJobs == 1 || argc <= 3) {
     for (x=2; x < argc; x++) {
 	Currem_global = 0;
 	if (strcmp(argv[0],argv[x]) == 0) {
@@ -3761,6 +4233,99 @@ errexit:
 	    break;
 	}
     }
+    } else {
+	struct RemoveFileTask *tasks;
+	thread **readers;
+	int batch_start;
+
+	tasks = calloc(RemoveJobs,sizeof(*tasks));
+	readers = calloc(RemoveJobs,sizeof(*readers));
+	if (!tasks || !readers) {
+	    fprintf(stderr,"Cannot allocate the remove-file reader pool\n");
+	    free(tasks);
+	    free(readers);
+	    fatal_exit();
+	}
+	while (Workthread < Maxt) {
+	    launch(procjob,NULL);
+	    Workthread++;
+	}
+	fprintf(stderr,"Reading up to %d remove files concurrently\n",RemoveJobs);
+	for (batch_start = 2; batch_start < argc; ) {
+	    int batch_count = argc - batch_start;
+	    int i, batch_end;
+
+	    if (batch_count > RemoveJobs)
+		batch_count = RemoveJobs;
+	    batch_end = batch_start + batch_count;
+	    memset(tasks,0,RemoveJobs*sizeof(*tasks));
+	    memset(readers,0,RemoveJobs*sizeof(*readers));
+
+	    for (i=0; i < batch_count; i++) {
+		struct RemoveFileTask *task = &tasks[i];
+		task->filename = argv[batch_start+i];
+		if (strcmp(argv[0],task->filename) == 0) {
+		    task->status = REMOVE_FILE_SAME_INPUT;
+		    continue;
+		}
+		if (strcmp(task->filename,"stdin") != 0) {
+		    if (stat(task->filename,&sb1)) {
+			task->status = REMOVE_FILE_OPEN_ERROR;
+			task->error_code = errno;
+			continue;
+		    }
+		    if (sb1.st_mode & S_IFDIR) {
+			task->status = REMOVE_FILE_DIRECTORY;
+			continue;
+		    }
+		}
+		readers[i] = launch(remove_file_worker,task);
+	    }
+	    for (i=0; i < batch_count; i++)
+		if (readers[i])
+		    join(readers[i]);
+	    possess(FreeWaiting);
+	    wait_for(FreeWaiting,TO_BE,Maxt);
+	    release(FreeWaiting);
+
+	    for (i=0; i < batch_count; i++) {
+		struct RemoveFileTask *task = &tasks[i];
+		switch (task->status) {
+		    case REMOVE_FILE_SAME_INPUT:
+			fprintf(stderr,"Skipping \"%s\" because it is the same as the input file\n",task->filename);
+			break;
+		    case REMOVE_FILE_DIRECTORY:
+			fprintf(stderr,"Reading \"%s\"... skipping directory\n",task->filename);
+			break;
+		    case REMOVE_FILE_OPEN_ERROR:
+			fprintf(stderr,"Reading \"%s\"... Can't open: %s\n",
+			    task->filename,strerror(task->error_code));
+			break;
+		    case REMOVE_FILE_READ_ERROR:
+			fprintf(stderr,"Reading \"%s\"... %"PRIu64" %s; read error: %s\n",
+			    task->filename,task->matched,
+			    DoAnalysis ? "matched" : (DoCommon ? "in common" : "removed"),
+			    task->error_text[0] ? task->error_text : "unknown error");
+			break;
+		    default:
+			fprintf(stderr,"Reading \"%s\"... %"PRIu64" %s\n",
+			    task->filename,task->matched,
+			    DoAnalysis ? "matched" : (DoCommon ? "in common" : "removed"));
+			break;
+		}
+	    }
+	    Totrem = __sync_fetch_and_add(&RemoveMatched_global,0);
+	    if (Unique_global <= Totrem) {
+		if (batch_end < argc)
+		    fprintf(stderr,"All target lines removed, skipping %d remaining file%s\n",
+			argc-batch_end,(argc-batch_end)==1 ? "" : "s");
+		break;
+	    }
+	    batch_start = batch_end;
+	}
+	free(readers);
+	free(tasks);
+    }
     current_utc_time(&curtime);
     wtime = (double) curtime.tv_sec + (double) (curtime.tv_nsec) / 1000000000.0;
     wtime -= (double) starttime.tv_sec + (double) (starttime.tv_nsec) / 1000000000.0;
@@ -3849,6 +4414,11 @@ errexit:
 	wtime -= (double) starttime.tv_sec + (double) (starttime.tv_nsec) / 1000000000.0;
 	fprintf(stderr,"in %.4f seconds\n",wtime);
 	current_utc_time(&starttime);
+    }
+
+    if (ManyMode) {
+	many_write(&many,Line,RemoveJobs);
+	goto finalexit;
     }
 
     if (strcmp(argv[1],"stdout") == 0) {
@@ -3966,7 +4536,10 @@ errexit:
 
     if (ProcMode == 2) {
 	munmap(Sortlist,(Estline+16)*sizeof(char *));
-	munmap(Fileinmem,Filesize+4096);
+	if (input_mapping_active)
+	    munmap(Fileinmem,input_map_size);
+	else
+	    free(Fileinmem);
 	fclose(vmfile);
 	if (fin) crd_close(fin);
     }
@@ -3996,7 +4569,7 @@ finalexit:
     }
 
 
-    return(0);
+    return(ManySkippedCount ? 2 : 0);
 }
 
 

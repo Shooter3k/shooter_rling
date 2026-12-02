@@ -3,7 +3,18 @@
 # rling - a better rli
 > rling is similar to the rli utility found in [hashcat-utils](https://github.com/hashcat/hashcat-utils), but much, much faster
 
+This is the **Shooter3k fork** of [Cynosureprime/rling](https://github.com/Cynosureprime/rling). It identifies itself as **rling 1.89-shooter.2**, based on upstream rling 1.89. Run `rling --version` to verify which executable is active.
+
+The fork adds **many-to-many deduplication**: point rling at a folder (or a set of files) and every line is kept exactly once across all of them, as if they were one big file, with each file rewritten in place.
+
+```bat
+rling -j 32 -e txt N:\wordlists
+```
+
+See [What's new in this fork](#whats-new-in-this-fork) for the full list of changes.
+
 ## Table of contents
+* [What's new in this fork](#whats-new-in-this-fork)
 * [General info](#general-info)
 * [Technologies](#technologies)
 * [Setup](#setup)
@@ -14,6 +25,36 @@
 * [Status](#status)
 * [Inspiration](#inspiration)
 * [Contact](#contact)
+
+## What's new in this fork
+
+### 1.89-shooter.2
+
+**Many-to-many mode (new)**
+* `-m` / `--many-to-many` deduplicates a whole set of files **in place**, treating them as one input. Each line survives only in the **oldest** file that contains it (creation time on Windows, modification time elsewhere; ties broken by path), and line order inside each file is kept.
+* A single operand (file, folder, or pattern such as `N:\lists\*`), or two wildcard operands (`rling M:\test\* M:\test\*`), selects many-to-many mode automatically.
+* Folders are processed **recursively**; junctions and symlinks are not followed. Repeated paths and hard links to the same file are processed once.
+* `-e ext[,ext]` / `--ext` limits the run to files with the given extensions (case-insensitive, repeatable), e.g. `-e txt,lst`. Implies `-m`.
+* Rewritten files keep their original creation and modification times. Results are staged and verified next to each original and then atomically replaced. Files that lose no lines are **not rewritten**.
+* Compressed files (gzip, xz, bzip2, zstd, whatever their extension) are reported, left untouched and listed in the summary; the other files are still processed and the exit status is `2`.
+* An end-of-run summary: files processed, changed and emptied, lines read and kept, duplicate lines removed (with percentage), bytes before and after, and the files that lost the most lines.
+
+**Scale and memory**
+* `-M size` caps memory in many-to-many mode (default: **half of physical RAM**). If the estimate for the in-memory engine is higher, rling switches automatically to the disk-backed mode.
+* `-f` with many-to-many uses a **disk-backed, partitioned** engine (up to 512 hash partitions in `-T`) with byte-identical results, for sets far larger than RAM. An interrupted run can simply be repeated.
+
+**Speed**
+* `-j N` (1–256, default 8) runs N threads for every per-file phase: a parallel folder walk (`FindFirstFileExW` with large fetch; no file is opened while scanning), a single "check" pass per file, concurrent reading (largest files first), and parallel staging/verification/replacement. On a tree of 657k files the scan and check went from more than a minute to about 11 seconds.
+* Remove files in the classic `input output remfile...` mode are also read concurrently with `-j`.
+* Faster large-file handling and native Windows build fixes.
+
+**Usability**
+* A progress bar for each phase (Scanning, Checking, Estimating, Reading or Partitioning, Writing, Verifying, Replacing) with counts, bytes, rate and ETA. `-v` prints one line per file instead.
+* Windows: long paths (over 260 characters) and Unicode file names work, through an embedded application manifest (UTF-8 code page, Windows 10 1903 or later).
+* `-V` / `--version` reports the fork version and the upstream base.
+* A Python test suite in `tests/` (`make test`, or `python -B -m unittest discover -s tests`).
+
+> **Back up your data before using many-to-many mode.** It modifies files in place by design.
 
 ## General info
 In July, 2020, @tychotithonus asked a simple question - theoretically, could rli be faster?  Answering that question took the CynoSurePrime team down several roads, looking for "the better ways" to handle the problem. It ended up in a "how many nanoseconds" race in the end!
@@ -39,8 +80,8 @@ rling dynamically sizes the memory to be appropriate for the file.  By not havin
 xxHash is a great new hashing method - its very fast and portable.  By combining a dynamic (overridable) hash table with an excellent hash function, performance was accelerated greatly.  Also, because hash tables are sized dynamically, there is no need to guess "optimal" hash sizes.
 * Multi threaded Binary searches and sorts\
 Thanks to blazer's multi threaded qsort, sorts are very fast, and make use of all of your system thread and multicore resources.  In general, hashing is faster than binary search, but binary search uses half of the memory, and can be many times faster for certain kinds of input.
-* Filesystem-based database for very large files\
-If you need to process very large datasets, and don't have enough memory, the -f option allows you to use a Berkeley db-based database instead of in-memory.  This does allow unlimited file sizes, but you do need substantial free disk space.  Use the -M option to give it more cache for the database, and -T to tell it where to put the databases (defaults to current directory).
+* File-backed index for very large files\
+If you need to process very large datasets and don't have enough memory, the -f option stores the line index in a memory-mapped temporary file instead of heap memory. This supports much larger files, but you need substantial free disk space; use -T to put the temporary index on a fast local disk (the default is the current directory).
 * Memory use estimates\
 For large files, memory use can still be high.  rling displays the estimated amount of memory to be used as soon as practical after reading the input files.  This can still be "too late" for some use cases - in general, you need at least 2 times the input file size in memory.
 * stdin/stdout/named pipes fully supported\
@@ -49,11 +90,21 @@ Thanks to the "read exactly once, write exactly once" method rling uses for file
 All input and remove files can be compressed, and rling detects the format automatically from the data itself — no suffix or flag required.  gzip, xz, bzip2 and zstd are all supported, each including files made of several concatenated streams.  Because detection reads the stream forward and never seeks or reopens it, every format works on `stdin` and named pipes just as well as on a regular file.  Plain (uncompressed) files work exactly as before with no performance penalty, and output is always uncompressed.  A truncated or corrupt compressed stream is a fatal error, never a silent short read, so a partial decode can never masquerade as a complete run.  `zip` and `7z` archives are not read — decompress those first, or pipe them through the matching tool.
 
 ## Setup
-Prebuilt binaries for every supported platform are attached to each
-[release](https://github.com/Cynosureprime/rling/releases), signed where the
-platform supports it, and are not kept in this repository.  Download the archive
-for your system and you are done.  Each archive also carries the manual pages
-under `man/man1`.
+A prebuilt 64-bit Windows binary of this fork is attached to each
+[Shooter3k/shooter_rling release](https://github.com/Shooter3k/shooter_rling/releases).
+Binaries are not kept in the repository.  To install on Windows:
+
+1. Download `rling-<version>-windows-x64.zip` from the latest release.
+2. Extract `rling.exe` to a folder such as `C:\rling`.
+3. Add that folder to `PATH` (System Properties > Environment Variables), or
+   replace an older `rling.exe` already on `PATH`.
+4. Open a new command prompt and check with `rling --version`; `where rling`
+   shows which copy runs.
+
+The archive also carries this README and the manual page under `man/man1`.
+Upstream binaries for other platforms are on the
+[Cynosureprime/rling releases](https://github.com/Cynosureprime/rling/releases)
+page; they do not include the many-to-many mode.
 
 To build from source instead, `make` produces `rling`, `getpass`, `rehex` and
 `splitlen`.  `rling` links the decompression libraries zlib, liblzma, libbz2 and
@@ -80,10 +131,40 @@ There was PowerPC specific altivec code, which has been removed (for now) as the
 * 64-bit systems are pretty much essential\
 While it may be possible to re-write portions of the code to run on 32-bit systems, it's probably going to hurt quite a bit.  Let me know if you do end up porting it to 32 bit, and why you think it was a good plan.
 
+For a native Windows build, put a 64-bit MinGW-w64 toolchain with zlib, liblzma,
+libbz2, libzstd, and pthread libraries on `PATH`, then run from the repository:
+
+```powershell
+windres -I win32 win32\rling.rc -O coff -o rling_res.o
+gcc -O3 -pthread -DINTEL -fgnu89-inline -Iwin32 -static -o rling.exe rling.c yarn.c qsort_mt.c rling_res.o -lz -llzma -lbz2 -lzstd
+python -B -m unittest discover -s tests
+```
+
+`rling_res.o` embeds `win32\rling.manifest`, which makes rling use UTF-8 for
+paths (Windows 10 1903 or later), so file names outside the system code page
+work.
+
+On Unix, `make test` builds rling and runs the same tests (Python 3 required).
+
 ## Usage
 
 ```
 rling [options] input output [remfile1 remfile2 ...]
+rling [-f] [-j N] [-e ext] -m pattern [pattern ...]
+rling [-f] [-j N] [-e ext] file|folder|pattern
+```
+
+The first form is the classic rli-style operation. The other two deduplicate the
+matched files in place, across all of them (see
+[Many-to-many deduplication](#many-to-many-deduplication-in-place)).
+
+Quick start for a folder tree of wordlists:
+
+```bat
+rem back up first: files are rewritten in place
+rling -j 32 -e txt N:\wordlists
+rem too big for RAM: use the disk-backed engine with temp files on a fast disk
+rling -f -T E:\tmp -j 16 -e txt N:\wordlists
 ```
 
 | Argument | Description |
@@ -96,6 +177,8 @@ rling [options] input output [remfile1 remfile2 ...]
 
 | Option | Description |
 | ------ | ----------- |
+| `-m`, `--many-to-many` | Deduplicate all matched files as one input, rewriting each file in place. A single file, folder, or pattern operand (`rling M:\test\*`), or two wildcard operands, also select this mode automatically. |
+| `-e ext[,ext]`, `--ext` | Many-to-many: process only files with these extensions (case-insensitive, leading dot optional, repeatable). Implies `-m`. Example: `rling -e txt,lst M:\test` |
 | `-i` | Ignore missing or inaccessible files on the remove list instead of aborting. |
 | `-d` | Remove duplicate lines from input (on by default). The first occurrence of each line is always kept. |
 | `-D file` | Write duplicate lines to `file`. Which lines are written is deterministic, but their **order is not** when more than one thread is used - worker threads append as they encounter them. Use `-t 1` if you need a reproducible ordering. |
@@ -104,16 +187,18 @@ rling [options] input output [remfile1 remfile2 ...]
 | `-s` | Sort output. Default is to preserve input order. Sorting makes `-b` and `-f` substantially faster. |
 | `-L` | Order output by line length, shortest first. Lengths are in **bytes**, so a multibyte character counts as more than one. Applied after all duplicate and remove passes, and stable, so equal-length lines keep the order the rest of the run gave them: `-s -L` is length-major and lexical-minor, while `-L` alone keeps input order within each length. Cannot be combined with `-2` or `-l`. |
 | `-t number` | Number of threads to use (default: all available cores). |
-| `-p prime` | Force the hash table to a specific size. A power-of-two value uses shift-and-mask instead of modulo. |
+| `-j number` | Files handled concurrently (default: 8, range: 1–256). Classic mode: remove files read in parallel. Many-to-many mode: threads that scan folders, check files, read inputs and stage/verify/replace results. Use `-j 1` for sequential operation; on fast SSDs or large trees of small files, 32–64 is often faster. Long forms: `--file-jobs` and `--remove-jobs`. |
+| `-p size` | Force the hash table to a specific size. By default rling selects a power of two so bucket selection uses a fast mask; other values use modulo. |
 | `-b` | Use binary search instead of hashing. Slower, but uses roughly half the memory. Produces the same output as the default hash mode. |
 | `-2` | Use rli2 mode. All files must already be sorted. Very low memory usage. |
-| `-f` | Use a file-backed Berkeley DB instead of memory. Slower, but supports very large files with limited RAM. |
-| `-l len` | Compare only the first `len` bytes of each line. Lines agreeing over that prefix are treated as the same line however they continue, so `abc`, `abcdef` and `abcXYZ` are one line under `-l 3`. This makes equality independent of length, which is why it cannot be combined with `-L`. Requires `-b`, `-2`, or `-f`. |
-| `-M memsize` | Maximum memory for `-f` mode cache (e.g., `-M 4g`). |
+| `-f` | Use a memory-mapped, file-backed line index. Slower, but supports very large files with limited RAM. With many-to-many mode, use the disk-backed partitioned mode described below. |
+| `-l len` | Compare only the first `len` bytes of each line. Cannot be combined with `-L`. Requires `-b`, `-2`, or `-f`. |
+| `-M memsize` | I/O buffer memory for `-2` mode. In many-to-many mode, the memory limit (default: half of physical RAM): above it the disk-backed `-f` engine is used automatically, and with `-f` it is the working budget (e.g., `-M 64g`). |
 | `-T path` | Directory to store temporary files in (default: current directory). |
 | `-q [cahwsl]` | Frequency analysis on input. Flags: `a` all, `c` count, `h` histogram, `w` word, `l` length, `s` running statistics. Additional files on the command line will be matched against the input. |
-| `-v` | Verbose mode. Displays timing for each section of the program. |
+| `-v` | Verbose mode. Displays timing for each section of the program. In many-to-many mode, prints one line per file instead of progress bars. |
 | `-h` | Display help. |
+| `-V`, `--version` | Display this fork's version and its upstream base version. |
 
 `stdin` and `stdout` can be used in place of any filename.
 
@@ -130,10 +215,119 @@ but they are written in whatever order the worker threads encounter them, so the
 order varies from run to run. Run with `-t 1` if you need it reproducible.
 
 ## Examples
+
+### Many-to-many deduplication (in place)
+
+```powershell
+.\rling.exe 'M:\test\*'
+.\rling.exe 'M:\test'
+.\rling.exe 'M:\test\*' 'M:\test\*'
+.\rling.exe --many-to-many 'M:\test\*.txt'
+.\rling.exe -m 'M:\first\*.txt' 'M:\second\*.txt'
+.\rling.exe -m -j 16 'M:\test\*.txt'
+.\rling.exe -e txt,lst 'M:\test'
+```
+
+All patterns form **one union of files**, not input and removal lists. Files are
+processed oldest first: by creation time on Windows (modification time on other
+systems), with ties in lexical order of their absolute paths (case-insensitive on
+Windows). Repeated or overlapping patterns include a file only once. Each line
+survives only in the oldest file containing it, at its first occurrence; line
+order inside each file is preserved. Rewritten files keep their original
+creation and modification times, so their age is unchanged in later runs. A
+newer file can become empty, but is not deleted.
+Matching directories (or directories given as operands) are processed
+recursively, including every file in their subfolders; linked directories
+(junctions and symlinks) are not followed. Empty files, CRLF, and missing final newlines
+are handled as in normal deduplication, with LF output.
+
+For example, if the older `a.txt` contains `apple, banana, apple` on separate
+lines and the newer `b.txt` contains `banana, cherry`, the rewritten files
+contain `apple, banana` and `cherry`, respectively. **Back up your files before using this mode.**
+
+In-place many-to-many mode requires writable regular text files; linked files
+and unmatched patterns are errors. A compressed file (gzip, xz, bzip2 or zstd,
+detected from its contents whatever its name) is reported as an error and left
+unchanged, the rest of the set is still processed, the summary lists the
+skipped files, and rling exits with status 2. It reads the entire set into
+memory and uses one shared hash index, or a smaller binary-search index with
+`-b` (or see `-f` below when the set does not fit in RAM). Before reading, rling
+samples each file to estimate the memory needed; if that exceeds `-M` (default:
+half of physical RAM), it switches to `-f` automatically, and it checks again
+with the exact line count before building the index. Eight files are read at
+a time by default, largest first; each reader starts the next file as soon as it
+finishes one. Use `-j 16`
+or `--file-jobs 16` for sixteen readers, or `-j 1` for sequential reads. Readers
+write into separate slices of the shared input buffer, so concurrency does not
+require a second copy of the dataset or change which duplicate survives.
+Each phase (estimating, reading or partitioning, writing or rewriting,
+replacing) shows a progress bar with files, bytes, rate and ETA. Add `-v` to
+print one line per file instead. Files are sampled for the estimate, so large
+sets do not need a full pre-read. The `-j` threads also scan folders, check
+each file (identity, compression, final newline) by opening it once, and stage
+and replace results. Files that lose no lines are left untouched rather than
+rewritten. `-t` independently controls processing threads. `-p` and `-v` remain available;
+`-n`, `-c`, `-q`, `-s`, `-L`, `-l`, `-2`, and `-D` are rejected. Normal
+single-input commands retain their existing behavior, including compressed input
+support.
+
+All results are staged beside their originals before any replacement, so allow
+free disk space for the unique output. Read or staging failures leave originals
+unchanged. Replacement is atomic **per file**, not for the entire set: if a later
+replacement fails, earlier files have already changed, and remaining temporary
+outputs are retained with their paths printed for recovery.
+
+Quote patterns on shells that expand wildcards (especially Unix shells) so the
+two-operand automatic form remains unambiguous. Explicit `-m` also accepts a list
+of individual filenames.
+
+### Many-to-many when the files do not fit in memory (`-f`)
+
+```powershell
+.\rling.exe -f 'M:\test\*' 'M:\test\*'
+.\rling.exe -m -f -M 8g -T 'D:\scratch' 'M:\test\*.txt'
+```
+
+Adding `-f` gives the same result, byte for byte, using a fixed memory budget
+and temporary disk space instead of holding the whole set in RAM:
+
+1. Up to eight files at a time (`-j`, largest first) are streamed, and each line
+   is written to one of up to 512 hash partitions in the `-T` directory, tagged
+   with its position (file age order, then line number).
+2. Up to eight `-t` workers deduplicate one partition at a time. The copy from
+   the oldest file (earliest line) wins, and the positions of the other copies
+   go to sorted drop lists.
+   A partition whose distinct lines do not fit is split again with a new hash
+   seed.
+3. The drop lists are merged while each file is streamed again, one at a time
+   in age order. Each file is
+   staged beside itself and replaced as soon as it is finished. Files with
+   nothing to remove (and no CRLF or missing final newline to fix) are not
+   touched.
+
+`-M` sets the memory budget (default: half of physical RAM, e.g. `-M 8g`);
+rling's own memory stays within it (in practice it peaks near half of it). On
+Windows, temporary and rewritten files are written through to disk so the
+system's write cache cannot fill RAM outside this budget.
+`-T` sets the temporary directory (default: the current directory). Temporary
+space can reach about three times the input size for very short lines, and each
+file needs room for one rewritten copy at a time. Partition files in `-T` are
+deleted automatically, even if rling is killed; a run killed while rewriting can
+leave one `<file>.rling-<pid>-<n>.tmp` file beside an input, which is safe to
+delete (a file with exactly that name whose `<file>` still exists is skipped as an
+input; other names are processed normally). Because files are replaced one at a
+time, an interrupted run leaves earlier files finished and later files
+unchanged; running the same command again produces the same final result. Only
+`-t`, `-j`, `-M`, `-T`, and `-v` affect this mode; `-b` and `-p` do not apply.
+
+### Single-input commands
+
 There are many common, and not so common uses for rling.\
 `rling big-file.txt new-file.txt /path/to/old-file.txt /path/to/others/*`\
 This will read in big-file.txt, remove any duplicate lines, then check /path/to/old-file.txt and
 all files matching /path/to/others/*.  Any line that is found in these files that also exists in big-file.txt will be removed.  Once all files are processed, new-file.txt is written with the lines that don't match.  This is a great way to remove lines from a new dictionary file, if already have them in your existing dictionary lists.
+
+Remove-file wildcards are read concurrently in groups of eight by default. Use `-j 16` to allow sixteen simultaneous readers, or `-j 1` to restore sequential reading. A command such as `rling -j 8 input.txt output.txt M:\wordlists\*` therefore keeps up to eight matching files in flight while preserving the same output and unique-removal counts.
 
 `rling -nb last-names.txt new-names.txt /path/to/names/[a-f]*`\
 This will read last-names.txt, *not* remove duplicates (-n switch), and use binary search (-b) to remove any last names that match those lines in the files /path/to/names/[a-f]*.
