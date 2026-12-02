@@ -31,11 +31,11 @@ See [What's new in this fork](#whats-new-in-this-fork) for the full list of chan
 ### 1.89-shooter.2
 
 **Many-to-many mode (new)**
-* `-m` / `--many-to-many` deduplicates a whole set of files **in place**, treating them as one input. Each line survives only in the **oldest** file that contains it (creation time on Windows, modification time elsewhere; ties broken by path), and line order inside each file is kept.
+* `-m` / `--many-to-many` deduplicates a whole set of files **in place**, treating them as one input. Each line survives only in the **oldest** file that contains it (creation time on Windows, modification time elsewhere; ties broken by path), at its first occurrence there, and line order inside each file is kept.
 * A single operand (file, folder, or pattern such as `N:\lists\*`), or two wildcard operands (`rling M:\test\* M:\test\*`), selects many-to-many mode automatically.
 * Folders are processed **recursively**; junctions and symlinks are not followed. Repeated paths and hard links to the same file are processed once.
 * `-e ext[,ext]` / `--ext` limits the run to files with the given extensions (case-insensitive, repeatable), e.g. `-e txt,lst`. Implies `-m`.
-* Rewritten files keep their original creation and modification times. Results are staged and verified next to each original and then atomically replaced. Files that lose no lines are **not rewritten**.
+* Rewritten files keep their original creation and modification times. Results are staged and verified next to each original and then atomically replaced. Files that lose no lines (and already use LF line endings with a final newline) are **not rewritten**. See [Which lines are kept and which are removed](#which-lines-are-kept-and-which-are-removed).
 * Compressed files (gzip, xz, bzip2, zstd, whatever their extension) are reported, left untouched and listed in the summary; the other files are still processed and the exit status is `2`.
 * An end-of-run summary: files processed, changed and emptied, lines read and kept, duplicate lines removed (with percentage), bytes before and after, and the files that lost the most lines.
 
@@ -228,22 +228,78 @@ order varies from run to run. Run with `-t 1` if you need it reproducible.
 .\rling.exe -e txt,lst 'M:\test'
 ```
 
-All patterns form **one union of files**, not input and removal lists. Files are
-processed oldest first: by creation time on Windows (modification time on other
-systems), with ties in lexical order of their absolute paths (case-insensitive on
-Windows). Repeated or overlapping patterns include a file only once. Each line
-survives only in the oldest file containing it, at its first occurrence; line
-order inside each file is preserved. Rewritten files keep their original
-creation and modification times, so their age is unchanged in later runs. A
-newer file can become empty, but is not deleted.
+All patterns form **one union of files**, not input and removal lists. Repeated
+or overlapping patterns, and hard links to the same file, include it only once.
 Matching directories (or directories given as operands) are processed
 recursively, including every file in their subfolders; linked directories
-(junctions and symlinks) are not followed. Empty files, CRLF, and missing final newlines
-are handled as in normal deduplication, with LF output.
+(junctions and symlinks) are not followed. **Back up your files before using this mode.**
 
-For example, if the older `a.txt` contains `apple, banana, apple` on separate
-lines and the newer `b.txt` contains `banana, cherry`, the rewritten files
-contain `apple, banana` and `cherry`, respectively. **Back up your files before using this mode.**
+#### Which lines are kept and which are removed
+
+rling puts every selected file in one order and then reads them as if they were
+a single file concatenated in that order. **The first copy of each line in that
+combined stream is kept; every later copy is removed**, whether it is in the
+same file or in a different one.
+
+1. **File order: oldest first.**
+   * Windows: by the file's **creation time** ("Date created" in Explorer).
+   * Other systems: by **modification time**.
+   * Files with exactly the same time are ordered by full path, alphabetically
+     (case-insensitive on Windows). The folder layout and the order of the
+     operands on the command line do **not** matter.
+2. **Inside a file: top to bottom.** If a line appears twice in the same file,
+   the first one is kept and the later one removed.
+3. **What counts as "the same line":** an exact byte-for-byte match of the line's
+   text.
+   * Case matters: `Cherry` and `cherry` are different lines.
+   * Spaces and tabs matter: `apple` and `apple ` (trailing space) are different.
+   * Line endings do not: `apple` followed by CRLF equals `apple` followed by LF.
+   * Blank lines are lines too: only the first blank line in the whole set is
+     kept.
+   * Text encodings are not converted: the same word in UTF-8 and UTF-16 is
+     two different byte sequences.
+4. **Nothing is reordered or added.** Kept lines stay in their original file in
+   their original order. Files are never merged, moved or deleted, so a newer
+   file whose lines all exist in older files ends up **empty** (0 bytes) but
+   stays on disk.
+5. **Line-ending clean-up.** A rewritten file always gets LF line endings and a
+   final newline. A file that loses no lines is left byte-for-byte untouched,
+   unless it has CRLF line endings or lacks a final newline, in which case it
+   is rewritten with the same lines in LF form.
+6. **Ages do not drift.** Rewritten files keep their original creation and
+   modification times, so running rling again, or adding new files to the set
+   later, gives the same priority. A file you add later only loses lines that
+   already exist in older files.
+
+The result is the same in the in-memory and `-f` (disk) modes, for any `-j` or
+`-t` value.
+
+Worked example (`old.txt` created before `new.txt`):
+
+| Line | `old.txt` before | `new.txt` before | Result |
+| ---- | ---------------- | ---------------- | ------ |
+| `apple` | lines 1 (CRLF) and 4 | — | kept at `old.txt` line 1; line 4 removed (same file, later) |
+| `banana` | line 2 | lines 1 and 6 | kept in `old.txt`; both copies in `new.txt` removed |
+| *(blank)* | line 3 | line 4 | kept in `old.txt`; removed from `new.txt` |
+| `Cherry` / `cherry` | `Cherry`, line 5 | `cherry`, line 2 | both kept (case differs) |
+| `apple ` (trailing space) | — | line 3 | kept (not the same as `apple`) |
+| `date`, `zeta` | — | lines 5 and 7 | kept (only in `new.txt`) |
+
+```text
+old.txt before   new.txt before                 old.txt after   new.txt after
+apple<CRLF>      banana                         apple           cherry
+banana           cherry                         banana          apple␠
+<blank>          apple␠                         <blank>         date
+apple            <blank>                        Cherry          zeta
+Cherry           date<CRLF>
+                 banana
+                 zeta  (no final newline)
+```
+
+(`␠` marks a trailing space.)
+
+To make a particular file win, make it the oldest: give it the earliest
+creation time (Windows) or modification time (elsewhere) before running.
 
 In-place many-to-many mode requires writable regular text files; linked files
 and unmatched patterns are errors. A compressed file (gzip, xz, bzip2 or zstd,
@@ -265,8 +321,8 @@ replacing) shows a progress bar with files, bytes, rate and ETA. Add `-v` to
 print one line per file instead. Files are sampled for the estimate, so large
 sets do not need a full pre-read. The `-j` threads also scan folders, check
 each file (identity, compression, final newline) by opening it once, and stage
-and replace results. Files that lose no lines are left untouched rather than
-rewritten. `-t` independently controls processing threads. `-p` and `-v` remain available;
+and replace results. Files that lose no lines (and already use LF endings with a final
+newline) are left untouched rather than rewritten. `-t` independently controls processing threads. `-p` and `-v` remain available;
 `-n`, `-c`, `-q`, `-s`, `-L`, `-l`, `-2`, and `-D` are rejected. Normal
 single-input commands retain their existing behavior, including compressed input
 support.

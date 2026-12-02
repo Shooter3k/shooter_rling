@@ -105,9 +105,33 @@ It implies
 Files are processed oldest first: by creation time on Windows and modification
 time elsewhere, with ties in lexical absolute-path order (case-insensitive on
 Windows).
-Each line is retained only at its first occurrence in the oldest file containing
-it. Line order within each file is preserved; a file may become empty.
-Rewritten files keep their original creation and modification times.
+The files are then treated as one stream, concatenated in that order, and
+the first copy of each line in the stream is kept; every later copy is removed,
+whether in the same file or a later one.
+The folder layout and the order of operands do not matter, only file age.
+.PP
+Lines are compared byte for byte: case, spaces and tabs are significant, and
+text encodings are not converted.
+A trailing carriage return is ignored, so CRLF and LF lines compare equal.
+Blank lines are deduplicated like any other line.
+.PP
+Kept lines stay in their original file and order; nothing is merged, moved or
+deleted, so a file whose lines all occur in older files becomes empty but
+remains.
+A rewritten file has LF line endings and a final newline.
+A file that loses no lines is left untouched unless it has CRLF line endings
+or lacks a final newline, in which case it is rewritten in LF form with the
+same lines.
+Rewritten files keep their original creation and modification times, so file
+order, and therefore which copy wins, is the same in later runs.
+To make a file win, give it the earliest time.
+The result is identical with and without
+.B \-f
+and for any
+.B \-j
+or
+.B \-t
+value.
 Back up inputs before using this mode.
 .PP
 Inputs must be writable regular files, not linked files.
@@ -128,8 +152,7 @@ Concurrency does not change which duplicate is retained.
 Each phase shows a progress bar with files, bytes, rate and ETA;
 .B \-v
 prints one line per file instead.
-The same threads scan folders, check each input and stage results;
-files that lose no lines are not rewritten.
+The same threads scan folders, check each input and stage results.
 The default hash mode and
 .B \-b
 are supported, together with
@@ -170,7 +193,6 @@ workers deduplicate each partition within the
 budget (default half of physical RAM), splitting any partition that does not
 fit; and every file is then streamed again, one at a time, and replaced as soon
 as it is done.
-Files with nothing to change are not rewritten.
 Temporary space can reach about three times the input size.
 An interrupted run can simply be repeated to finish the set.
 .B \-b
