@@ -724,28 +724,10 @@ static void md_merge_pop(struct MDMerge *m) {
 /* ---- pass 3: rewrite files ---------------------------------------------- */
 
 static FILE *md_stage_open(struct ManyFile *file, int *fdout) {
-    int fd = -1, attempt;
+    int fd;
     FILE *output;
-    file->temporary = md_alloc(strlen(file->path)+80);
-    for (attempt=0; attempt<100; attempt++) {
-        sprintf(file->temporary,"%s.rling-%d-%d.tmp",file->path,getpid(),attempt);
-#ifdef _WIN32
-        fd = md_open_win(file->temporary,0);
-#else
-        fd = open(file->temporary,O_WRONLY | O_CREAT | O_EXCL
-#ifdef O_BINARY
-                  | O_BINARY
-#endif
-                  ,0600);
-#endif
-        if (fd >= 0 || errno != EEXIST)
-            break;
-    }
-    if (fd < 0) {
-        free(file->temporary);
-        file->temporary = NULL;
+    if ((fd = many_create_staging(file,1)) < 0)
         md_fail("cannot create staged output beside",file->path);
-    }
     output = fdopen(fd,"wb");
     if (!output) {
         close(fd);
@@ -851,18 +833,11 @@ static uint64_t md_rewrite(struct ManyFile *file, struct MDMerge *merge, uint64_
         errno = 0;
         md_fail("input changed during processing",file->path);
     }
-#ifdef _WIN32
-    if (!MoveFileExA(file->temporary,file->path,MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-#else
-    if (rename(file->temporary,file->path))
-#endif
-    {
+    if (many_commit_staging(file)) {
         fprintf(stderr,"Cannot replace \"%s\"; its result is saved as \"%s\"\n",
                 file->path,file->temporary);
         fatal_exit();
     }
-    free(file->temporary);
-    file->temporary = NULL;
     file->lines_kept = kept;
     (*rewritten)++;
     if (MDVerbose)
@@ -1127,6 +1102,7 @@ static void many_disk(struct ManyFiles *set, uint64_t budget, int threads, int j
 
     /* Pass 3 */
     md_merge_init(&merge,&st,budget);
+    many_cleanup_begin(set,jobs);
     many_progress_start(&rewrite_progress,"Rewriting   ",set);
     for (i=0; i<set->count; i++) {
         kept += md_rewrite(&set->files[i],&merge,&rewritten);
@@ -1150,6 +1126,8 @@ static void many_disk(struct ManyFiles *set, uint64_t budget, int threads, int j
     free(st.segments);
     free_lock(st.mutex);
     Write_global = kept;
+    many_cleanup_end();
+    many_free_temporaries(set);
     many_report(set);
     for (i=0; i<set->count; i++)
         free(set->files[i].path);

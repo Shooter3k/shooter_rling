@@ -3,7 +3,7 @@
 # rling - a better rli
 > rling is similar to the rli utility found in [hashcat-utils](https://github.com/hashcat/hashcat-utils), but much, much faster
 
-This is the **Shooter3k fork** of [Cynosureprime/rling](https://github.com/Cynosureprime/rling). It identifies itself as **rling 1.89-shooter.2**, based on upstream rling 1.89. Run `rling --version` to verify which executable is active.
+This is the **Shooter3k fork** of [Cynosureprime/rling](https://github.com/Cynosureprime/rling). It identifies itself as **rling 1.89-shooter.3**, based on upstream rling 1.89. Run `rling --version` to verify which executable is active.
 
 The fork adds **many-to-many deduplication**: point rling at a folder (or a set of files) and every line is kept exactly once across all of them, as if they were one big file, with each file rewritten in place.
 
@@ -27,6 +27,12 @@ See [What's new in this fork](#whats-new-in-this-fork) for the full list of chan
 * [Contact](#contact)
 
 ## What's new in this fork
+
+### 1.89-shooter.3
+
+* **Temporary files are cleaned up.** Pressing Ctrl+C or Ctrl+Break, closing the console window, or sending SIGTERM/SIGHUP during a many-to-many run deletes that run's unfinished `<file>.rling-<pid>-<n>.tmp` staging files and exits with status `130` (`128+signal` for SIGTERM/SIGHUP on Unix). Files already replaced stay replaced; all others are unchanged.
+* **Leftovers from earlier killed runs are removed** (for example after a crash, power loss or Task Manager kill). See [Temporary files](#temporary-files-and-interrupted-runs) for exactly which files qualify. Only rling's own staging files are ever deleted, never other `.tmp` files.
+* The summary reports how many leftover temporary files were removed, left in place, or could not be removed.
 
 ### 1.89-shooter.2
 
@@ -337,6 +343,43 @@ Quote patterns on shells that expand wildcards (especially Unix shells) so the
 two-operand automatic form remains unambiguous. Explicit `-m` also accepts a list
 of individual filenames.
 
+#### Temporary files and interrupted runs
+
+Each rewritten file is first staged beside its original as
+`<file>.rling-<pid>-<n>.tmp` (`<pid>` is rling's process ID) and then atomically
+renamed over it.
+
+* **Ctrl+C, Ctrl+Break, closing the console window, SIGTERM or SIGHUP**: rling
+  stops, deletes the staging files *this run* created but has not yet renamed,
+  prints how many it removed, and exits with status `130` (on Unix, `128+signal`,
+  e.g. `143` for SIGTERM). Files already
+  replaced keep their new content; the rest are unchanged. Running the same
+  command again finishes the job with the same final result.
+* **Hard kills** (Task Manager, `taskkill /F`, `kill -9`, power loss) cannot be
+  intercepted and may leave staging files behind. The next many-to-many run
+  that meets them deletes a leftover only when **all** of these hold:
+  1. its name is exactly `<file>.rling-<digits>-<digits>.tmp`;
+  2. `<file>` (the original) still exists as a regular file;
+  3. the process ID in the name is not a running process whose program name
+     starts with `rling` on this machine.
+
+  This check happens before `-e` filtering, so `-e txt` still removes
+  `a.txt.rling-1234-0.tmp`. Leftovers are only met when the operand is a folder
+  or a pattern that matches them (`dir` and `dir\*` do; `dir\*.txt` does not).
+  Leftovers belonging to a running rling are left alone, and every other file,
+  including any other `.tmp` file, is processed as an ordinary input. The
+  summary shows the counts:
+
+  ```text
+  Leftover temp files removed: 3 (from interrupted runs)
+  Temp files left in place:    0 (belong to a running rling)
+  Temp files not removable:    0
+  ```
+
+  `-v` prints each leftover individually. Process IDs are only checked on the
+  local machine, so do not run rling on the same files from two computers at
+  once.
+
 ### Many-to-many when the files do not fit in memory (`-f`)
 
 ```powershell
@@ -368,10 +411,10 @@ system's write cache cannot fill RAM outside this budget.
 `-T` sets the temporary directory (default: the current directory). Temporary
 space can reach about three times the input size for very short lines, and each
 file needs room for one rewritten copy at a time. Partition files in `-T` are
-deleted automatically, even if rling is killed; a run killed while rewriting can
-leave one `<file>.rling-<pid>-<n>.tmp` file beside an input, which is safe to
-delete (a file with exactly that name whose `<file>` still exists is skipped as an
-input; other names are processed normally). Because files are replaced one at a
+deleted automatically, even if rling is killed; staging files beside inputs are
+cleaned up as described in
+[Temporary files and interrupted runs](#temporary-files-and-interrupted-runs).
+Because files are replaced one at a
 time, an interrupted run leaves earlier files finished and later files
 unchanged; running the same command again produces the same final result. Only
 `-t`, `-j`, `-M`, `-T`, and `-v` affect this mode; `-b` and `-p` do not apply.

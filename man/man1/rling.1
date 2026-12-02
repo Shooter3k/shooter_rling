@@ -16,7 +16,7 @@
 .\" Revision 1.1  2026/08/29 16:30:16  dlr
 .\" Initial revision: rling(1) man page. Four processing modes with their memory tradeoffs, all 17 options including -v and -T, and the -M no-effect-outside--2 caveat.
 .\"
-.TH RLING 1 "2026-12-02" "rling 1.89-shooter.2" "Password Recovery"
+.TH RLING 1 "2026-12-03" "rling 1.89-shooter.3" "Password Recovery"
 .SH NAME
 rling \- remove, intersect, deduplicate and analyse line-oriented lists
 .SH SYNOPSIS
@@ -177,6 +177,29 @@ Read or staging errors leave originals unchanged.
 Replacement is atomic per file, not across the entire set.
 If replacement fails partway through, earlier files have already been rewritten;
 remaining temporary results are retained and their paths are printed for recovery.
+.PP
+Staging files are named
+.IR file .rling\- pid \- n .tmp.
+Interrupting a run with Ctrl+C, Ctrl+Break, closing the console window,
+SIGINT, SIGTERM or SIGHUP deletes the staging files this run has not yet
+renamed and exits with status 130 (128 plus the signal number on POSIX); files already replaced keep their new
+content.
+After a hard kill, staging files may remain.
+A later many-to-many run that meets such a file while collecting inputs (before
+.B \-e
+filtering) deletes it only if its name matches that pattern exactly, the
+original
+.I file
+still exists, and
+.I pid
+is not a running process whose program name starts with
+.B rling
+on this machine.
+Staging files of a running rling are skipped; all other files, including other
+.B .tmp
+files, are ordinary inputs.
+The summary reports how many leftovers were removed, left in place, or could not
+be removed.
 .PP
 Adding
 .B \-f
@@ -401,7 +424,7 @@ Print the usage summary and exit.
 .SH "EXIT STATUS"
 0 on normal completion, 1 on a usage error, a missing file without
 .BR \-i ,
-or an allocation failure.  In many-to-many mode, 2 when compressed inputs were skipped.  A total runtime line is printed to standard
+or an allocation failure.  In many-to-many mode, 2 when compressed inputs were skipped, and 130 (or 128 plus the signal number on POSIX) when the run was interrupted.  A total runtime line is printed to standard
 error on the way out.
 .SH EXAMPLES
 Deduplicate a concatenation, preserving first-seen order:

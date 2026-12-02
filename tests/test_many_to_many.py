@@ -4,8 +4,10 @@ import lzma
 import os
 from pathlib import Path
 import random
+import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -299,6 +301,88 @@ class ManyToManyTests(unittest.TestCase):
                 self.assertEqual(lookalikes[0].read_bytes(), b"notes\n")
                 self.assertEqual(lookalikes[1].read_bytes(), b"orphan\n")
 
+    def test_leftover_staging_files_of_finished_runs_are_removed(self):
+        finished = subprocess.Popen([sys.executable, "-c", "pass"])
+        finished.wait()
+        dead = finished.pid
+        running = subprocess.Popen([str(EXE), "stdin", "stdout"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(running.wait)
+        self.addCleanup(running.stdin.close)
+        self.addCleanup(running.kill)
+        for mode in ([], ["-f", "-T", self.folder]):
+            with self.subTest(mode=mode):
+                for path in self.folder.iterdir():
+                    shutil.rmtree(path) if path.is_dir() else path.unlink()
+                sub = self.folder / "sub"
+                sub.mkdir()
+                original = self.file("a.txt", b"one\n")
+                stale = [self.file(f"a.txt.rling-{dead}-0.tmp", b"stale\n"),
+                         self.file(f"sub/b.txt.rling-{dead}-3.tmp", b"stale\n")]
+                (sub / "b.txt").write_bytes(b"two\n")
+                kept = {
+                    # staging file of a rling that is still running
+                    self.file(f"a.txt.rling-{running.pid}-0.tmp", b"live\n"): b"live\n",
+                    # right shape, but its original does not exist
+                    self.file(f"gone.txt.rling-{dead}-0.tmp", b"x\n"): b"x\n",
+                    # other .tmp files are never touched
+                    self.file("a.txt.tmp", b"y\n"): b"y\n",
+                    self.file(f"a.txt.rling-{dead}.tmp", b"z\n"): b"z\n",
+                    self.file(f"a.txt.rling-{dead}-0.tmp.bak", b"w\n"): b"w\n",
+                    self.file(f"a.txt.rling-{dead}-0x.tmp", b"v\n"): b"v\n",
+                    self.file("report.tmp", b"u\n"): b"u\n",
+                }
+                result = self.run_rling(*mode, "-e", "txt", self.folder)
+                for path in stale:
+                    self.assertFalse(path.exists(), path)
+                for path, data in kept.items():
+                    self.assertEqual(path.read_bytes(), data, path)
+                self.assertEqual(original.read_bytes(), b"one\n")
+                report = result.stderr.decode()
+                self.assertIn("Leftover temp files removed: 2", report)
+                self.assertIn("Temp files left in place:    1", report)
+
+    @unittest.skipUnless(os.name == "nt", "console control events are Windows-only")
+    def test_interrupt_removes_only_this_runs_staging_files(self):
+        import signal
+        line = b"%08d-padding-to-make-the-files-large-enough\n"
+        for mode in ([], ["-f", "-T", self.folder]):
+            with self.subTest(mode=mode):
+                for path in self.folder.iterdir():
+                    path.unlink()
+                shared = b"".join(line % i for i in range(20000))
+                oldest = self.file("000.txt", shared)
+                os.utime(oldest, ns=(1_000_000_000, 1_000_000_000))
+                set_creation_time(oldest, 1_000_000_000)
+                originals = {}
+                for n in range(1, 120):
+                    data = shared + b"".join(line % (n * 100000 + i) for i in range(20000))
+                    originals[self.file(f"{n:03}.txt", data)] = data
+                deduped = {path: data[len(shared):] for path, data in originals.items()}
+                foreign = self.file("000.txt.rling-1-0.tmp.keep", b"foreign\n")
+                process = subprocess.Popen([str(EXE), *map(str, mode), "-j", "1", self.folder],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                           creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+                staged = f".rling-{process.pid}-"
+                try:
+                    while process.poll() is None and not any(staged in p.name for p in self.folder.iterdir()):
+                        pass
+                    if process.poll() is not None:
+                        self.skipTest("run finished before it could be interrupted")
+                    process.send_signal(signal.CTRL_BREAK_EVENT)
+                    _, stderr = process.communicate(timeout=60)
+                except BaseException:
+                    process.kill()
+                    process.communicate()
+                    raise
+                self.assertEqual(process.returncode, 130, stderr.decode(errors="replace"))
+                self.assertIn(b"Interrupted: removing", stderr)
+                self.assertEqual([p.name for p in self.folder.iterdir() if staged in p.name], [])
+                self.assertEqual(foreign.read_bytes(), b"foreign\n")
+                self.assertEqual(oldest.read_bytes(), shared)
+                for path, data in originals.items():
+                    self.assertIn(path.read_bytes(), (data, deduped[path]), path)
+
     def test_exact_two_wildcard_command(self):
         first = self.file("a.txt", b"apple\nbanana\napple\n")
         second = self.file("b.txt", b"banana\ncherry\napple\ncherry\n")
@@ -469,8 +553,9 @@ class ManyToManyTests(unittest.TestCase):
         self.assertEqual([path.read_bytes() for path in files], expected)
         self.assertEqual(clean.read_bytes(), b"only-here\n")
         self.assertEqual(clean.stat().st_mtime_ns, 1_000_000_000)
-        self.assertEqual(leftover.read_bytes(), b"w1\nw2\n")
-        leftover.unlink()
+        # pid 1 is not a running rling, so its leftover staging file is removed.
+        self.assertFalse(leftover.exists())
+        self.assertIn(b"Leftover temp files removed: 1", result.stderr)
         self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["0.txt", "1.txt", "2.txt", "z.txt"])
 
     @unittest.skipUnless(os.name == "nt", "directory junctions are Windows-only")

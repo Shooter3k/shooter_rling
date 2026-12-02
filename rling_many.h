@@ -4,6 +4,7 @@
 #ifndef _WIN32
 #include <glob.h>
 #include <dirent.h>
+#include <signal.h>
 #ifndef __linux__
 #include <utime.h>
 #endif
@@ -11,7 +12,8 @@
 
 struct ManyFile {
     char *path;
-    char *temporary;
+    char *temporary;    /* staging file this run created; published only once it exists */
+    int replaced;       /* temporary has been renamed over path */
     struct stat original;
     uint64_t start, end;
     int append_newline;
@@ -34,6 +36,289 @@ struct ManyFiles {
 
 /* -v prints a line per file; otherwise phases show a single progress bar. */
 static int ManyVerbose;
+
+/* ---- staging-file cleanup ------------------------------------------------
+ * Results are staged as "<file>.rling-<pid>-<n>.tmp".  An interrupt (Ctrl+C,
+ * Ctrl+Break, closing the console, logoff or shutdown; SIGINT, SIGTERM or
+ * SIGHUP elsewhere) removes the staging files THIS run created and has not
+ * yet renamed over their originals, and nothing else.  A file is published in
+ * ManyFile.temporary only after this run has created it (exclusively), and
+ * the handler waits for in-flight creations, so it never deletes a name it
+ * did not create.  Interrupted originals are unchanged; replaced files are
+ * complete. */
+static struct ManyFiles *ManyActiveSet;
+static int ManyInterrupted, ManyCreating, ManyCleanupJobs = 8;
+
+static void many_park(void) {
+    for (;;)
+#ifdef _WIN32
+        Sleep(INFINITE);
+#else
+        pause();
+#endif
+}
+
+static void many_park_if_interrupted(void) {
+    if (__atomic_load_n(&ManyInterrupted,__ATOMIC_SEQ_CST))
+        many_park();
+}
+
+static int many_unfinished(struct ManyFile *file) {
+    return __atomic_load_n(&file->temporary,__ATOMIC_SEQ_CST) &&
+           !__atomic_load_n(&file->replaced,__ATOMIC_SEQ_CST);
+}
+
+#ifdef _WIN32
+struct ManyCleanup {
+    struct ManyFiles *set;
+    size_t next, removed;
+};
+
+static DWORD WINAPI many_cleanup_worker(LPVOID payload) {
+    struct ManyCleanup *c = payload;
+    size_t i;
+    while ((i = __atomic_fetch_add(&c->next,1,__ATOMIC_SEQ_CST)) < c->set->count) {
+        struct ManyFile *file = &c->set->files[i];
+        /* A rename racing with this delete makes one of them fail; either
+           way the original is intact or fully replaced. */
+        if (many_unfinished(file) && DeleteFileA(file->temporary))
+            __atomic_add_fetch(&c->removed,1,__ATOMIC_SEQ_CST);
+    }
+    return 0;
+}
+#endif
+
+static void many_interrupt_cleanup(void) {
+    struct ManyFiles *set;
+    size_t i, pending = 0;
+    int waited;
+    if (__atomic_exchange_n(&ManyInterrupted,1,__ATOMIC_SEQ_CST))
+        many_park();    /* a second signal: the first handler finishes the job */
+    set = __atomic_load_n(&ManyActiveSet,__ATOMIC_SEQ_CST);
+    if (!set)
+        return;
+    /* Creations that started before the flag was set finish and publish
+       their names; later ones see the flag and stop without creating. */
+    for (waited=0; waited<1000 && __atomic_load_n(&ManyCreating,__ATOMIC_SEQ_CST); waited++) {
+#ifdef _WIN32
+        Sleep(10);
+#else
+        struct timespec ts = {0,10000000};
+        nanosleep(&ts,NULL);
+#endif
+    }
+#ifdef _WIN32
+    for (i=0; i<set->count; i++)
+        pending += many_unfinished(&set->files[i]);
+    fprintf(stderr,"\nInterrupted: removing %zu unfinished temporary files...\n",pending);
+    {
+        struct ManyCleanup c;
+        HANDLE threads[64];
+        int n = ManyCleanupJobs < 1 ? 1 : ManyCleanupJobs > 64 ? 64 : ManyCleanupJobs, t, started = 0;
+        c.set = set;
+        c.next = 0;
+        c.removed = 0;
+        for (t=0; t<n; t++)
+            if ((threads[started] = CreateThread(NULL,0,many_cleanup_worker,&c,0,NULL)) != NULL)
+                started++;
+        if (!started)
+            many_cleanup_worker(&c);
+        WaitForMultipleObjects((DWORD)started,threads,TRUE,INFINITE);
+        fprintf(stderr,"Removed %zu temporary files. Files already replaced are complete; "
+                       "the others are unchanged. Re-run to finish.\n",c.removed);
+    }
+#else
+    /* Signal handler: only async-signal-safe calls. */
+    (void)pending;
+    for (i=0; i<set->count; i++)
+        if (many_unfinished(&set->files[i]))
+            unlink(set->files[i].temporary);
+    {
+        static const char msg[] = "\nInterrupted: removed unfinished temporary files. "
+                                  "Files already replaced are complete; the others are unchanged.\n";
+        ssize_t ignored = write(2,msg,sizeof(msg)-1);
+        (void)ignored;
+    }
+#endif
+}
+
+#ifdef _WIN32
+static BOOL WINAPI many_console_handler(DWORD type) {
+    (void)type;
+    many_interrupt_cleanup();
+    ExitProcess(130);
+    return TRUE;
+}
+#else
+static void many_signal_handler(int sig) {
+    many_interrupt_cleanup();
+    _exit(128 + sig);
+}
+#endif
+
+/* Brackets the phases that create staging files. */
+static void many_cleanup_begin(struct ManyFiles *set, int jobs) {
+    static int installed;
+    ManyCleanupJobs = jobs;
+    if (!installed) {
+        installed = 1;
+        FatalExitHook = many_park_if_interrupted;
+#ifdef _WIN32
+        SetConsoleCtrlHandler(many_console_handler,TRUE);
+#else
+        {
+            struct sigaction sa;
+            memset(&sa,0,sizeof(sa));
+            sa.sa_handler = many_signal_handler;
+            sigemptyset(&sa.sa_mask);
+            sigaction(SIGINT,&sa,NULL);
+            sigaction(SIGTERM,&sa,NULL);
+            sigaction(SIGHUP,&sa,NULL);
+        }
+#endif
+    }
+    __atomic_store_n(&ManyActiveSet,set,__ATOMIC_SEQ_CST);
+}
+
+/* After this the handler no longer touches the set, so it may be freed. */
+static void many_cleanup_end(void) {
+    __atomic_store_n(&ManyActiveSet,NULL,__ATOMIC_SEQ_CST);
+    many_park_if_interrupted();
+}
+
+/* Creates "<path>.rling-<pid>-<n>.tmp" exclusively (never opening an existing
+   file) and records it in file->temporary.  On Windows the file is shared for
+   delete, so the interrupt handler can remove it while it is being written.
+   Returns a descriptor, or -1 with errno set. */
+static int many_create_staging(struct ManyFile *file, int write_through) {
+    char *name = malloc(strlen(file->path)+80);
+    int fd = -1, attempt, saved;
+    if (!name) {
+        errno = ENOMEM;
+        return -1;
+    }
+    __atomic_add_fetch(&ManyCreating,1,__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&ManyInterrupted,__ATOMIC_SEQ_CST)) {
+        __atomic_sub_fetch(&ManyCreating,1,__ATOMIC_SEQ_CST);
+        many_park();
+    }
+    for (attempt=0; attempt<100; attempt++) {
+        sprintf(name,"%s.rling-%d-%d.tmp",file->path,getpid(),attempt);
+#ifdef _WIN32
+        {
+            HANDLE handle = CreateFileA(name,GENERIC_WRITE,FILE_SHARE_READ | FILE_SHARE_DELETE,NULL,CREATE_NEW,
+                                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN |
+                                        (write_through ? FILE_FLAG_WRITE_THROUGH : 0),NULL);
+            if (handle == INVALID_HANDLE_VALUE) {
+                DWORD error = GetLastError();
+                errno = error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS ? EEXIST :
+                        error == ERROR_DISK_FULL ? ENOSPC :
+                        error == ERROR_PATH_NOT_FOUND || error == ERROR_FILE_NOT_FOUND ? ENOENT : EACCES;
+            } else if ((fd = _open_osfhandle((intptr_t)handle,_O_BINARY)) < 0) {
+                CloseHandle(handle);
+                DeleteFileA(name);
+                errno = EMFILE;
+                break;
+            }
+        }
+#else
+        (void)write_through;
+        fd = open(name,O_WRONLY | O_CREAT | O_EXCL,0600);
+#endif
+        if (fd >= 0 || errno != EEXIST)
+            break;
+    }
+    saved = errno;
+    if (fd >= 0)
+        __atomic_store_n(&file->temporary,name,__ATOMIC_SEQ_CST);
+    __atomic_sub_fetch(&ManyCreating,1,__ATOMIC_SEQ_CST);
+    if (fd < 0)
+        free(name);
+    errno = saved;
+    return fd;
+}
+
+/* Renames the staged result over the original. */
+static int many_commit_staging(struct ManyFile *file) {
+    int ok;
+    many_park_if_interrupted();
+#ifdef _WIN32
+    ok = MoveFileExA(file->temporary,file->path,MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    ok = rename(file->temporary,file->path) == 0;
+#endif
+    if (!ok) {
+        many_park_if_interrupted();
+        return -1;
+    }
+    __atomic_store_n(&file->replaced,1,__ATOMIC_SEQ_CST);
+    return 0;
+}
+
+/* Removes staging files that were never renamed (error paths). */
+static void many_discard_outputs(struct ManyFiles *set) {
+    size_t i;
+    for (i=0; i<set->count; i++)
+        if (set->files[i].temporary && !set->files[i].replaced)
+            unlink(set->files[i].temporary);
+}
+
+static void many_free_temporaries(struct ManyFiles *set) {
+    size_t i;
+    for (i=0; i<set->count; i++) {
+        free(set->files[i].temporary);
+        set->files[i].temporary = NULL;
+    }
+}
+
+/* ---- leftover staging files from earlier runs ------------------------------
+ * Removed only when the name is exactly "<existing file>.rling-<pid>-<n>.tmp"
+ * and process <pid> is not a running rling. */
+static size_t ManyStaleRemoved, ManyStaleInUse, ManyStaleFailed;
+
+/* Nonzero unless process `pid` is known not to be a running rling.  Doubtful
+   cases (no permission to inspect it) count as running, keeping the file. */
+static int many_pid_is_rling(unsigned long pid) {
+    if (pid == (unsigned long)getpid())
+        return 1;
+#ifdef _WIN32
+    {
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,(DWORD)pid);
+        DWORD code = 0, size;
+        WCHAR image[2048], *base, *p;
+        int running;
+        if (!process)
+            return GetLastError() != ERROR_INVALID_PARAMETER;   /* that error: no such process */
+        running = !GetExitCodeProcess(process,&code) || code == STILL_ACTIVE;
+        size = sizeof(image)/sizeof(image[0]);
+        if (running && QueryFullProcessImageNameW(process,0,image,&size)) {
+            for (base = p = image; *p; p++)
+                if (*p == L'\\' || *p == L'/')
+                    base = p + 1;
+            running = _wcsnicmp(base,L"rling",5) == 0;
+        }
+        CloseHandle(process);
+        return running;
+    }
+#else
+    if (kill((pid_t)pid,0) && errno == ESRCH)
+        return 0;
+#ifdef __linux__
+    {
+        char path[64], comm[32] = "";
+        FILE *f;
+        snprintf(path,sizeof(path),"/proc/%lu/comm",pid);
+        if ((f = fopen(path,"r")) != NULL) {
+            int known = fgets(comm,sizeof(comm),f) != NULL;
+            fclose(f);
+            if (known)
+                return strncmp(comm,"rling",5) == 0;
+        }
+    }
+#endif
+    return 1;
+#endif
+}
 
 /* Compressed inputs cannot be rewritten in place. They are skipped, the rest
    of the set is processed, and the run exits with status 2. */
@@ -197,6 +482,7 @@ static void many_pool_worker(void *payload) {
     for (;;) {
         size_t i;
         int failed, saved;
+        many_park_if_interrupted();
         possess(pool->mutex);
         if (pool->failed != SIZE_MAX || pool->next >= pool->set->count) {
             release(pool->mutex);
@@ -207,6 +493,8 @@ static void many_pool_worker(void *payload) {
         errno = 0;
         failed = pool->fn(&pool->set->files[i],scratch);
         saved = errno;
+        if (failed)
+            many_park_if_interrupted();
         possess(pool->mutex);
         if (!failed)
             many_progress_step(&pool->progress,&pool->set->files[i]);
@@ -356,7 +644,8 @@ static int many_age_compare(const void *a, const void *b) {
 static int many_restore_times(const struct ManyFile *file, const char *staged) {
 #ifdef _WIN32
     int ok;
-    HANDLE handle = CreateFileA(staged,FILE_WRITE_ATTRIBUTES,0,NULL,OPEN_EXISTING,0,NULL);
+    HANDLE handle = CreateFileA(staged,FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL,OPEN_EXISTING,0,NULL);
     if (handle == INVALID_HANDLE_VALUE)
         return -1;
     ok = SetFileTime(handle,&file->created,&file->accessed,&file->modified);
@@ -408,7 +697,7 @@ static int many_identity_compare(const void *a, const void *b) {
 
 /* Staging files are named "<original>.rling-<pid>-<attempt>.tmp"; only treat a
    name as one when it has exactly that shape and <original> exists beside it. */
-static int many_is_staging(const char *path) {
+static int many_is_staging(const char *path, unsigned long *pid) {
     const char *marker = NULL, *p, *s;
     struct stat sb;
     char *original;
@@ -422,6 +711,7 @@ static int many_is_staging(const char *path) {
     s = marker + 7;
     if (!isdigit((unsigned char)*s))
         return 0;
+    *pid = strtoul(s,NULL,10);
     while (isdigit((unsigned char)*s))
         s++;
     if (*s++ != '-' || !isdigit((unsigned char)*s))
@@ -439,6 +729,42 @@ static int many_is_staging(const char *path) {
     found = !many_stat(original,&sb) && S_ISREG(sb.st_mode);
     free(original);
     return found;
+}
+
+/* Handles a leftover staging file met while collecting inputs: removes it if
+   its run is over, otherwise leaves it.  Returns nonzero if path was one. */
+static int many_handle_staging(const char *path) {
+    unsigned long pid;
+    if (!many_is_staging(path,&pid))
+        return 0;
+    if (many_pid_is_rling(pid)) {
+        __atomic_add_fetch(&ManyStaleInUse,1,__ATOMIC_SEQ_CST);
+        if (ManyVerbose)
+            fprintf(stderr,"\nLeaving staging file of running rling (pid %lu): \"%s\"\n",pid,path);
+        return 1;
+    }
+#ifdef _WIN32
+    if (DeleteFileA(path)) {
+#else
+    if (!unlink(path)) {
+#endif
+        __atomic_add_fetch(&ManyStaleRemoved,1,__ATOMIC_SEQ_CST);
+        if (ManyVerbose)
+            fprintf(stderr,"\nRemoved leftover staging file \"%s\"\n",path);
+    } else {
+        __atomic_add_fetch(&ManyStaleFailed,1,__ATOMIC_SEQ_CST);
+        fprintf(stderr,"\nCannot remove leftover staging file \"%s\"\n",path);
+    }
+    return 1;
+}
+
+static void many_stale_report(void) {
+    if (ManyStaleRemoved)
+        fprintf(stderr,"  Leftover temp files removed: %s (from interrupted runs)\n",commify(ManyStaleRemoved));
+    if (ManyStaleInUse)
+        fprintf(stderr,"  Temp files left in place:    %s (belong to a running rling)\n",commify(ManyStaleInUse));
+    if (ManyStaleFailed)
+        fprintf(stderr,"  Temp files not removable:    %s\n",commify(ManyStaleFailed));
 }
 
 #ifdef _WIN32
@@ -500,12 +826,10 @@ static void many_add(struct ManyFiles *set, const char *path) {
         return;
     }
 #endif
+    if (S_ISREG(sb.st_mode) && many_handle_staging(path))
+        return;
     if (S_ISREG(sb.st_mode) && !many_extension_wanted(path))
         return;
-    if (S_ISREG(sb.st_mode) && many_is_staging(path)) {
-        fprintf(stderr,"Skipping leftover rling staging file \"%s\"\n",path);
-        return;
-    }
     if (!S_ISREG(sb.st_mode)) {
         fprintf(stderr,"Many-to-many mode requires regular files: \"%s\"\n",path);
         fatal_exit();
@@ -670,12 +994,7 @@ static void many_take_found(struct ManyFiles *set, const char *dir, const WIN32_
         many_dir_push(subdirs,nsub,capsub,child);
         return;
     }
-    if (!many_extension_wanted(child)) {
-        free(child);
-        return;
-    }
-    if (many_is_staging(child)) {
-        fprintf(stderr,"\nSkipping leftover rling staging file \"%s\"\n",child);
+    if (many_handle_staging(child) || !many_extension_wanted(child)) {
         free(child);
         return;
     }
@@ -1289,12 +1608,6 @@ static uint64_t many_estimate_lines(struct ManyFiles *set) {
     return total;
 }
 
-static void many_discard_outputs(struct ManyFiles *set) {
-    size_t i;
-    for (i=0; i<set->count; i++)
-        if (set->files[i].temporary)
-            unlink(set->files[i].temporary);
-}
 
 static int many_removed_descending(const void *a, const void *b) {
     const struct ManyFile *left = *(const struct ManyFile * const *)a;
@@ -1342,6 +1655,7 @@ static void many_report(struct ManyFiles *set) {
         fprintf(stderr,", %.2f%%)",many_percent(bytes_in-bytes_out,bytes_in));
     }
     fprintf(stderr,"\n");
+    many_stale_report();
 
     if (!touched) {
         many_skip_report();
@@ -1392,7 +1706,7 @@ static uint64_t many_count_lines(const struct ManyFile *file) {
    would come out byte-identical are left alone. */
 static int many_stage_file(struct ManyFile *file, char *buf) {
     FILE *output = NULL;
-    int fd = -1, attempt, saved;
+    int fd = -1, saved;
     size_t buffered = 0;
     uint64_t index, kept = 0;
 
@@ -1404,29 +1718,8 @@ static int many_stage_file(struct ManyFile *file, char *buf) {
         file->bytes_out = (uint64_t)file->original.st_size;
         return 0;
     }
-    file->temporary = malloc(strlen(file->path)+80);
-    if (!file->temporary) {
-        errno = ENOMEM;
+    if ((fd = many_create_staging(file,0)) < 0)
         return -1;
-    }
-    for (attempt=0; attempt<100; attempt++) {
-        sprintf(file->temporary,"%s.rling-%d-%d.tmp",file->path,getpid(),attempt);
-        fd = open(file->temporary,O_WRONLY | O_CREAT | O_EXCL
-#ifdef O_BINARY
-                  | O_BINARY
-#endif
-                  ,0600);
-        if (fd >= 0 || errno != EEXIST)
-            break;
-    }
-    if (fd < 0) {
-        /* Never remove a pre-existing file whose name we tried. */
-        saved = errno;
-        free(file->temporary);
-        file->temporary = NULL;
-        errno = saved;
-        return -1;
-    }
     output = fdopen(fd,"wb");
     if (!output) {
         saved = errno;
@@ -1502,16 +1795,7 @@ static int many_replace_file(struct ManyFile *file, char *scratch) {
     (void)scratch;
     if (!file->rewrite)
         return 0;
-#ifdef _WIN32
-    if (!MoveFileExA(file->temporary,file->path,MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return -1;
-#else
-    if (rename(file->temporary,file->path))
-        return -1;
-#endif
-    free(file->temporary);
-    file->temporary = NULL;
-    return 0;
+    return many_commit_staging(file);
 }
 
 static void many_write(struct ManyFiles *set, uint64_t lines, int jobs) {
@@ -1533,6 +1817,7 @@ static void many_write(struct ManyFiles *set, uint64_t lines, int jobs) {
         file->sl_end = index;
         file->lines_kept = index - file->sl_first - removed;
     }
+    many_cleanup_begin(set,jobs);
     failed = many_pool(set,jobs,"Writing  ",many_stage_file,MANY_WRITE_BUFFER);
     if (failed != SIZE_MAX) {
         fprintf(stderr,"Cannot stage many-to-many output for \"%s\": %s; no files rewritten\n",
@@ -1554,14 +1839,16 @@ static void many_write(struct ManyFiles *set, uint64_t lines, int jobs) {
     if (failed != SIZE_MAX) {
         size_t done = 0;
         for (i=0; i<set->count; i++)
-            done += set->files[i].rewrite && !set->files[i].temporary;
+            done += set->files[i].replaced;
         fprintf(stderr,"Cannot replace \"%s\"; %zu files already rewritten.\n"
                        "Remaining results are saved for recovery:\n",set->files[failed].path,done);
         for (i=0; i<set->count; i++)
-            if (set->files[i].temporary)
+            if (set->files[i].temporary && !set->files[i].replaced)
                 fprintf(stderr,"  %s\n",set->files[i].temporary);
         fatal_exit();
     }
+    many_cleanup_end();
+    many_free_temporaries(set);
     many_report(set);
     for (i=0; i<set->count; i++)
         free(set->files[i].path);

@@ -406,10 +406,17 @@ extern int optopt;
 extern int opterr;
 extern int optreset;
 
-#define RLING_VERSION "1.89-shooter.2"
+#define RLING_VERSION "1.89-shooter.3"
 #define RLING_UPSTREAM_VERSION "1.89"
 /*
  * $Log: rling.c,v $
+ * Shooter release 1.89-shooter.3  2026/12/03
+ * Many-to-many cleanup of staging files: Ctrl+C, Ctrl+Break, closing the
+ * console window, SIGTERM or SIGHUP delete this run's unfinished
+ * <file>.rling-<pid>-<n>.tmp files and exit with status 130.  Leftovers from
+ * earlier killed runs met while collecting inputs are deleted when their
+ * original still exists and their pid is not a running rling process.
+ *
  * Shooter release 1.89-shooter.2  2026/12/02
  * Many-to-many mode: deduplicate a whole set of files in place, as if they
  * were one file, keeping each line only in the oldest file (creation time on
@@ -994,9 +1001,15 @@ void current_utc_time(struct timespec *ts) {
 #endif
 }
 
+/* Set by many-to-many mode: a thread that fails because an interrupt handler
+   is deleting its staging file waits for the handler instead of exiting. */
+static void (*FatalExitHook)(void);
+
 void fatal_exit(void) {
     struct timespec curtime;
     double wtime;
+    if (FatalExitHook)
+        FatalExitHook();
     current_utc_time(&curtime);
     wtime = (double)curtime.tv_sec + (double)(curtime.tv_nsec) / 1000000000.0;
     wtime -= (double)inittime.tv_sec + (double)(inittime.tv_nsec) / 1000000000.0;
