@@ -3,7 +3,7 @@
 # rling - a better rli
 > rling is similar to the rli utility found in [hashcat-utils](https://github.com/hashcat/hashcat-utils), but much, much faster
 
-This is the **Shooter3k fork** of [Cynosureprime/rling](https://github.com/Cynosureprime/rling). It identifies itself as **rling 1.89-shooter.3**, based on upstream rling 1.89. Run `rling --version` to verify which executable is active.
+This is the **Shooter3k fork** of [Cynosureprime/rling](https://github.com/Cynosureprime/rling). It identifies itself as **rling 1.89-shooter.4**, based on upstream rling 1.89. Run `rling --version` to verify which executable is active.
 
 The fork adds **many-to-many deduplication**: point rling at a folder (or a set of files) and every line is kept exactly once across all of them, as if they were one big file, with each file rewritten in place.
 
@@ -27,6 +27,12 @@ See [What's new in this fork](#whats-new-in-this-fork) for the full list of chan
 * [Contact](#contact)
 
 ## What's new in this fork
+
+### 1.89-shooter.4
+
+* **Faster rewriting.** Many-to-many mode now writes, checks and replaces each file in one pass (a single `Rewriting` progress bar), as `-f` already did, instead of three passes over the whole set (`Writing`, `Verifying`, `Replacing`). Each file is still written to a temporary file and atomically renamed over the original, so it is never half-written.
+* **Replacements no longer wait for the disk** by default, which was the main cost of `Replacing` on slow or pooled drives. `--write-through` restores the old wait.
+* `--stage-all` restores the old behavior: every result is written and every original checked for outside changes before any file is replaced. See [Rewriting modes](#rewriting-modes---stage-all-and---write-through).
 
 ### 1.89-shooter.3
 
@@ -55,7 +61,7 @@ See [What's new in this fork](#whats-new-in-this-fork) for the full list of chan
 * Faster large-file handling and native Windows build fixes.
 
 **Usability**
-* A progress bar for each phase (Scanning, Checking, Estimating, Reading or Partitioning, Writing, Verifying, Replacing) with counts, bytes, rate and ETA. `-v` prints one line per file instead.
+* A progress bar for each phase (Scanning, Checking, Estimating, Reading or Partitioning, Rewriting; Writing, Verifying and Replacing with `--stage-all`) with counts, bytes, rate and ETA. `-v` prints one line per file instead.
 * Windows: long paths (over 260 characters) and Unicode file names work, through an embedded application manifest (UTF-8 code page, Windows 10 1903 or later).
 * `-V` / `--version` reports the fork version and the upstream base.
 * A Python test suite in `tests/` (`make test`, or `python -B -m unittest discover -s tests`).
@@ -193,7 +199,7 @@ rling -f -T E:\tmp -j 16 -e txt N:\wordlists
 | `-s` | Sort output. Default is to preserve input order. Sorting makes `-b` and `-f` substantially faster. |
 | `-L` | Order output by line length, shortest first. Lengths are in **bytes**, so a multibyte character counts as more than one. Applied after all duplicate and remove passes, and stable, so equal-length lines keep the order the rest of the run gave them: `-s -L` is length-major and lexical-minor, while `-L` alone keeps input order within each length. Cannot be combined with `-2` or `-l`. |
 | `-t number` | Number of threads to use (default: all available cores). |
-| `-j number` | Files handled concurrently (default: 8, range: 1–256). Classic mode: remove files read in parallel. Many-to-many mode: threads that scan folders, check files, read inputs and stage/verify/replace results. Use `-j 1` for sequential operation; on fast SSDs or large trees of small files, 32–64 is often faster. Long forms: `--file-jobs` and `--remove-jobs`. |
+| `-j number` | Files handled concurrently (default: 8, range: 1–256). Classic mode: remove files read in parallel. Many-to-many mode: threads that scan folders, check files, read inputs and rewrite results. Use `-j 1` for sequential operation; on fast SSDs or large trees of small files, 32–64 is often faster. Long forms: `--file-jobs` and `--remove-jobs`. |
 | `-p size` | Force the hash table to a specific size. By default rling selects a power of two so bucket selection uses a fast mask; other values use modulo. |
 | `-b` | Use binary search instead of hashing. Slower, but uses roughly half the memory. Produces the same output as the default hash mode. |
 | `-2` | Use rli2 mode. All files must already be sorted. Very low memory usage. |
@@ -202,6 +208,8 @@ rling -f -T E:\tmp -j 16 -e txt N:\wordlists
 | `-M memsize` | I/O buffer memory for `-2` mode. In many-to-many mode, the memory limit (default: half of physical RAM): above it the disk-backed `-f` engine is used automatically, and with `-f` it is the working budget (e.g., `-M 64g`). |
 | `-T path` | Directory to store temporary files in (default: current directory). |
 | `-q [cahwsl]` | Frequency analysis on input. Flags: `a` all, `c` count, `h` histogram, `w` word, `l` length, `s` running statistics. Additional files on the command line will be matched against the input. |
+| `--stage-all` | Many-to-many: write every result and check every original before replacing any file (three phases: Writing, Verifying, Replacing). Default: each file is replaced as soon as its own result is written. Ignored with `-f`. |
+| `--write-through` | Many-to-many: wait until each replacement has reached the disk before continuing. Slower, especially on network or pooled drives; protects recent replacements against power loss. |
 | `-v` | Verbose mode. Displays timing for each section of the program. In many-to-many mode, prints one line per file instead of progress bars. |
 | `-h` | Display help. |
 | `-V`, `--version` | Display this fork's version and its upstream base version. |
@@ -333,11 +341,37 @@ newline) are left untouched rather than rewritten. `-t` independently controls p
 single-input commands retain their existing behavior, including compressed input
 support.
 
-All results are staged beside their originals before any replacement, so allow
-free disk space for the unique output. Read or staging failures leave originals
-unchanged. Replacement is atomic **per file**, not for the entire set: if a later
-replacement fails, earlier files have already changed, and remaining temporary
-outputs are retained with their paths printed for recovery.
+#### Rewriting modes (`--stage-all` and `--write-through`)
+
+Every changed file is written to a temporary file beside it, which is then
+renamed over the original in one atomic step. A file is therefore always either
+completely old or completely new, never half-written. Read errors stop the run
+before any file is changed.
+
+* **Default (one `Rewriting` phase).** Each of the `-j` threads takes a file,
+  writes its result, checks that the original has not been changed by another
+  program since it was read (size, modification time and file identity), and
+  replaces it straight away. This needs free space for only `-j` results at a
+  time. If a file fails, rling stops, deletes its unfinished temporary files,
+  and reports how many files were already rewritten; the rest are unchanged.
+* **`--stage-all` (`Writing`, `Verifying`, `Replacing`).** All results are
+  written first, then all originals are checked, and only then is any file
+  replaced. A write error (for example a full disk) or an original changed by
+  another program therefore stops the run with **no** file changed. It needs
+  free space for the whole unique output at once and is slower.
+
+Either way, replacement is atomic per file, not for the whole set. A run that
+stops partway leaves some files rewritten and the others untouched. No unique
+line is lost: a line is only removed from a file when an earlier copy is kept,
+and that copy is present in both the old and new version of its file. Running
+the same command again completes the job. If a rename fails, the finished
+result is kept and its path printed for recovery.
+
+By default replacements are not forced to disk immediately; Windows (or the OS)
+writes them in the background, which is much faster on network and pooled
+drives. `--write-through` waits until each replacement is on disk (on Windows
+`MOVEFILE_WRITE_THROUGH`; elsewhere `fsync` of the file and its folder), which
+protects recently replaced files if power is lost in the middle of a run.
 
 Quote patterns on shells that expand wildcards (especially Unix shells) so the
 two-operand automatic form remains unambiguous. Explicit `-m` also accepts a list
@@ -407,7 +441,8 @@ and temporary disk space instead of holding the whole set in RAM:
 `-M` sets the memory budget (default: half of physical RAM, e.g. `-M 8g`);
 rling's own memory stays within it (in practice it peaks near half of it). On
 Windows, temporary and rewritten files are written through to disk so the
-system's write cache cannot fill RAM outside this budget.
+system's write cache cannot fill RAM outside this budget (the final rename
+waits for the disk only with `--write-through`).
 `-T` sets the temporary directory (default: the current directory). Temporary
 space can reach about three times the input size for very short lines, and each
 file needs room for one rewritten copy at a time. Partition files in `-T` are

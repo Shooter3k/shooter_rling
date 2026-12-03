@@ -406,10 +406,16 @@ extern int optopt;
 extern int opterr;
 extern int optreset;
 
-#define RLING_VERSION "1.89-shooter.3"
+#define RLING_VERSION "1.89-shooter.4"
 #define RLING_UPSTREAM_VERSION "1.89"
 /*
  * $Log: rling.c,v $
+ * Shooter release 1.89-shooter.4  2026/12/03
+ * Many-to-many replaces each file as soon as its own result is written and
+ * checked (one "Rewriting" phase, as -f does); --stage-all restores staging
+ * and verifying the whole set before any replacement.  Replacements no
+ * longer wait for the disk unless --write-through is given.
+ *
  * Shooter release 1.89-shooter.3  2026/12/03
  * Many-to-many cleanup of staging files: Ctrl+C, Ctrl+Break, closing the
  * console window, SIGTERM or SIGHUP delete this run's unfinished
@@ -3104,6 +3110,8 @@ int main(int argc, char **argv) {
 	{"version",no_argument,NULL,'V'},
 	{"many-to-many",no_argument,NULL,'m'},
 	{"ext",required_argument,NULL,'e'},
+	{"write-through",no_argument,NULL,256},
+	{"stage-all",no_argument,NULL,257},
 	{NULL,0,NULL,0}
     };
 #endif
@@ -3151,6 +3159,8 @@ errexit:
 		fprintf(stderr,"Add -f when the files do not fit in memory (disk-backed, uses -M and -T).\n\n");
 		fprintf(stderr,"\t-m, --many-to-many\tKeep each line only once across all matched files\n");
 		fprintf(stderr,"\t-e ext[,ext]\tMany-to-many: only process files with these extensions\n\t\t\t(repeatable, case-insensitive; implies -m), e.g. -e txt,lst\n");
+		fprintf(stderr,"\t--stage-all\tMany-to-many: write and verify every result before\n\t\t\treplacing any file (default: replace each file as soon\n\t\t\tas its result is written)\n");
+		fprintf(stderr,"\t--write-through\tMany-to-many: wait until each replaced file is on\n\t\t\tdisk (slower; safer if power is lost)\n");
 		fprintf(stderr,"\t-i\t\tIgnore any error/missing files on remove list\n");
 		fprintf(stderr,"\t-d\t\tRemoves duplicate lines from input (on by default)\n");
 		fprintf(stderr,"\t-D file\t\tWrite duplicates to file\n");
@@ -3344,6 +3354,12 @@ errexit:
 	    case 'v':
 		DoDebug = 1;
 		ManyVerbose = 1;
+		break;
+	    case 256:
+		ManyWriteThrough = 1;
+		break;
+	    case 257:
+		ManyStageAll = 1;
 		break;
 	}
     }

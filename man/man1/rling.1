@@ -16,7 +16,7 @@
 .\" Revision 1.1  2026/08/29 16:30:16  dlr
 .\" Initial revision: rling(1) man page. Four processing modes with their memory tradeoffs, all 17 options including -v and -T, and the -M no-effect-outside--2 caveat.
 .\"
-.TH RLING 1 "2026-12-03" "rling 1.89-shooter.3" "Password Recovery"
+.TH RLING 1 "2026-12-03" "rling 1.89-shooter.4" "Password Recovery"
 .SH NAME
 rling \- remove, intersect, deduplicate and analyse line-oriented lists
 .SH SYNOPSIS
@@ -172,11 +172,29 @@ and
 .B \-D
 are rejected.
 .PP
-Results are staged beside the originals before any replacement.
-Read or staging errors leave originals unchanged.
+Each changed file is written to a temporary file beside it and then atomically
+renamed over the original, so a file is never half-written.
+By default each file is written, checked for changes by other programs, and
+replaced as soon as its own result is ready (one
+.B Rewriting
+phase).
+With
+.BR \-\-stage\-all ,
+every result is written and every original checked before any file is replaced
+(phases
+.BR Writing ,
+.B Verifying
+and
+.BR Replacing ),
+so a write error or an externally changed input leaves every file unchanged;
+this needs free space for the whole unique output.
 Replacement is atomic per file, not across the entire set.
-If replacement fails partway through, earlier files have already been rewritten;
-remaining temporary results are retained and their paths are printed for recovery.
+If a run stops partway, earlier files have already been rewritten and the rest
+are unchanged; running the same command again completes the job.
+A result whose rename failed is kept and its path printed for recovery.
+Replacements are not forced to disk unless
+.B \-\-write\-through
+is given.
 .PP
 Staging files are named
 .IR file .rling\- pid \- n .tmp.
@@ -407,6 +425,17 @@ Deduplicate all matched files in place as one set.  See
 .BI \-e " ext[,ext...]"
 Many-to-many: process only files with these extensions.  Implies
 .BR \-m .
+.TP
+.B \-\-stage\-all
+Many-to-many: write every result and check every original before replacing any
+file.  By default each file is replaced as soon as its own result is written.
+Ignored with
+.BR \-f .
+.TP
+.B \-\-write\-through
+Many-to-many: wait until each replacement has reached the disk.
+Slower, especially on network or pooled drives; protects recently replaced
+files against power loss.
 .TP
 .BI \-j " count"
 Files handled concurrently, 1 to 256, default 8: remove files are read in

@@ -14,6 +14,7 @@ struct ManyFile {
     char *path;
     char *temporary;    /* staging file this run created; published only once it exists */
     int replaced;       /* temporary has been renamed over path */
+    int failed_step;    /* 1 write, 2 input changed, 3 rename (per-file rewriting) */
     struct stat original;
     uint64_t start, end;
     int append_newline;
@@ -36,6 +37,11 @@ struct ManyFiles {
 
 /* -v prints a line per file; otherwise phases show a single progress bar. */
 static int ManyVerbose;
+/* --write-through: wait until each replacement is on disk (slower, safer
+   against power loss).  --stage-all: stage and verify every result before
+   replacing any original; by default each file is replaced as soon as its
+   own result is written. */
+static int ManyWriteThrough, ManyStageAll;
 
 /* ---- staging-file cleanup ------------------------------------------------
  * Results are staged as "<file>.rling-<pid>-<n>.tmp".  An interrupt (Ctrl+C,
@@ -243,9 +249,36 @@ static int many_commit_staging(struct ManyFile *file) {
     int ok;
     many_park_if_interrupted();
 #ifdef _WIN32
-    ok = MoveFileExA(file->temporary,file->path,MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    ok = MoveFileExA(file->temporary,file->path,MOVEFILE_REPLACE_EXISTING |
+                     (ManyWriteThrough ? MOVEFILE_WRITE_THROUGH : 0)) != 0;
 #else
+    if (ManyWriteThrough) {
+        int fd = open(file->temporary,O_RDONLY);
+        if (fd < 0 || fsync(fd)) {
+            int saved = errno;
+            if (fd >= 0)
+                close(fd);
+            errno = saved;
+            many_park_if_interrupted();
+            return -1;
+        }
+        close(fd);
+    }
     ok = rename(file->temporary,file->path) == 0;
+    if (ok && ManyWriteThrough) {
+        char *dir = strdup(file->path), *slash = dir ? strrchr(dir,'/') : NULL;
+        int fd;
+        if (dir) {
+            if (slash)
+                *(slash == dir ? slash+1 : slash) = 0;
+            fd = open(slash ? dir : ".",O_RDONLY);
+            if (fd >= 0) {
+                fsync(fd);
+                close(fd);
+            }
+            free(dir);
+        }
+    }
 #endif
     if (!ok) {
         many_park_if_interrupted();
@@ -1798,6 +1831,51 @@ static int many_replace_file(struct ManyFile *file, char *scratch) {
     return many_commit_staging(file);
 }
 
+/* Default: write, check and replace one file at a time, like -f does. */
+static int many_rewrite_file(struct ManyFile *file, char *buf) {
+    if (many_stage_file(file,buf)) {
+        file->failed_step = 1;
+        return -1;
+    }
+    if (many_verify_file(file,NULL)) {
+        file->failed_step = 2;
+        return -1;
+    }
+    if (many_replace_file(file,NULL)) {
+        file->failed_step = 3;
+        return -1;
+    }
+    return 0;
+}
+
+/* Reports a per-file rewriting failure: originals not yet replaced are
+   unchanged, so unfinished results are removed, except a complete result
+   whose rename failed, which is kept for recovery. */
+static void many_rewrite_failed(struct ManyFiles *set, size_t failed) {
+    struct ManyFile *bad = &set->files[failed];
+    size_t i, done = 0;
+    int saved = errno;
+    for (i=0; i<set->count; i++)
+        done += set->files[i].replaced;
+    if (bad->failed_step == 2)
+        fprintf(stderr,"Input changed during processing: \"%s\"\n",bad->path);
+    else if (bad->failed_step == 3)
+        fprintf(stderr,"Cannot replace \"%s\": %s; its result is saved as \"%s\"\n",
+                bad->path,strerror(saved),bad->temporary);
+    else
+        fprintf(stderr,"Cannot write many-to-many output for \"%s\": %s\n",bad->path,strerror(saved));
+    for (i=0; i<set->count; i++) {
+        struct ManyFile *file = &set->files[i];
+        if (file->temporary && !file->replaced && file->failed_step != 3) {
+            remove(file->temporary);
+            file->temporary = NULL;
+        }
+    }
+    fprintf(stderr,"%zu files were already rewritten; the others are unchanged. "
+                   "Run the same command again to finish.\n",done);
+    fatal_exit();
+}
+
 static void many_write(struct ManyFiles *set, uint64_t lines, int jobs) {
     size_t i, failed;
     uint64_t index = 0;
@@ -1818,6 +1896,15 @@ static void many_write(struct ManyFiles *set, uint64_t lines, int jobs) {
         file->lines_kept = index - file->sl_first - removed;
     }
     many_cleanup_begin(set,jobs);
+    if (!ManyStageAll) {
+        failed = many_pool(set,jobs,"Rewriting",many_rewrite_file,MANY_WRITE_BUFFER);
+        if (failed != SIZE_MAX)
+            many_rewrite_failed(set,failed);
+        Write_global = 0;
+        for (i=0; i<set->count; i++)
+            Write_global += set->files[i].lines_kept;
+        goto finished;
+    }
     failed = many_pool(set,jobs,"Writing  ",many_stage_file,MANY_WRITE_BUFFER);
     if (failed != SIZE_MAX) {
         fprintf(stderr,"Cannot stage many-to-many output for \"%s\": %s; no files rewritten\n",
@@ -1847,6 +1934,7 @@ static void many_write(struct ManyFiles *set, uint64_t lines, int jobs) {
                 fprintf(stderr,"  %s\n",set->files[i].temporary);
         fatal_exit();
     }
+finished:
     many_cleanup_end();
     many_free_temporaries(set);
     many_report(set);

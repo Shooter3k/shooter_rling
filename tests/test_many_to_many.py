@@ -246,15 +246,20 @@ class ManyToManyTests(unittest.TestCase):
         for n in range(4200):
             self.file(f"f{n}.txt", b"shared\nline%d\n" % n)
         with tempfile.TemporaryDirectory() as scratch:
-            for disk, bars in (((), ("Estimating [", "Reading   [", "Writing   [", "Replacing [")),
-                               (("-f", "-T", scratch), ("Partitioning [", "Rewriting    ["))):
-                with self.subTest(disk=bool(disk)):
-                    report = self.run_rling(*disk, self.folder).stderr.decode()
+            for args, bars, absent, read in (
+                    (("--stage-all",), ("Estimating [", "Reading   [", "Writing   [", "Verifying [", "Replacing ["),
+                     ("Rewriting",), "8,400"),
+                    ((), ("Estimating [", "Reading   [", "Rewriting ["), ("Writing   [", "Verifying ["), "4,201"),
+                    (("-f", "-T", scratch), ("Partitioning [", "Rewriting    ["), (), "4,201")):
+                with self.subTest(args=args):
+                    report = self.run_rling(*args, self.folder).stderr.decode()
                     for bar in bars:
                         self.assertIn(bar, report)
+                    for bar in absent:
+                        self.assertNotIn(bar, report)
                     self.assertNotIn("Reading many-to-many input", report)
                     self.assertNotIn("Partitioning \"", report)
-                    self.assertIn("Lines read:               %s" % ("8,400" if not disk else "4,201"), report)
+                    self.assertIn("Lines read:               %s" % read, report)
         report = self.run_rling("-v", self.folder / "f1.txt").stderr.decode()
         self.assertIn("Reading many-to-many input", report)
         self.assertNotIn("Reading   [", report)
