@@ -16,7 +16,7 @@
 .\" Revision 1.1  2026/08/29 16:30:16  dlr
 .\" Initial revision: rling(1) man page. Four processing modes with their memory tradeoffs, all 17 options including -v and -T, and the -M no-effect-outside--2 caveat.
 .\"
-.TH RLING 1 "2026-12-03" "rling 1.89-shooter.4" "Password Recovery"
+.TH RLING 1 "2026-12-03" "rling 1.89-shooter.5" "Password Recovery"
 .SH NAME
 rling \- remove, intersect, deduplicate and analyse line-oriented lists
 .SH SYNOPSIS
@@ -118,10 +118,10 @@ Blank lines are deduplicated like any other line.
 Kept lines stay in their original file and order; nothing is merged, moved or
 deleted, so a file whose lines all occur in older files becomes empty but
 remains.
-A rewritten file has LF line endings and a final newline.
-A file that loses no lines is left untouched unless it has CRLF line endings
-or lacks a final newline, in which case it is rewritten in LF form with the
-same lines.
+Only files that lose lines are written; they get LF line endings and a final
+newline.
+A file that loses no lines is left byte-for-byte untouched, including CRLF
+line endings or a missing final newline.
 Rewritten files keep their original creation and modification times, so file
 order, and therefore which copy wins, is the same in later runs.
 To make a file win, give it the earliest time.
@@ -152,7 +152,7 @@ Concurrency does not change which duplicate is retained.
 Each phase shows a progress bar with files, bytes, rate and ETA;
 .B \-v
 prints one line per file instead.
-The same threads scan folders, check each input and stage results.
+The same threads scan folders, check each input and write results.
 The default hash mode and
 .B \-b
 are supported, together with
@@ -172,31 +172,40 @@ and
 .B \-D
 are rejected.
 .PP
-Each changed file is written to a temporary file beside it and then atomically
-renamed over the original, so a file is never half-written.
-By default each file is written, checked for changes by other programs, and
-replaced as soon as its own result is ready (one
-.B Rewriting
-phase).
+By default, like upstream rling's output, the
+.B \-j
+threads each open a file that lost lines, check that it was not changed since
+it was read, write its kept lines from memory over the start of the file, cut
+off the rest and restore its modification time (one
+.B Writing
+phase); no temporary file is used.
+Interrupting with Ctrl+C lets files being written finish.
+After a hard kill or power loss a file can be left partly written: its
+unwritten original lines remain after the written part, so no unique line is
+lost, but duplicates and one partial line can remain.
 With
 .BR \-\-stage\-all ,
-every result is written and every original checked before any file is replaced
-(phases
+every result is written to a temporary file beside its original and every
+original checked before any file is atomically renamed over (phases
 .BR Writing ,
 .B Verifying
 and
 .BR Replacing ),
-so a write error or an externally changed input leaves every file unchanged;
-this needs free space for the whole unique output.
-Replacement is atomic per file, not across the entire set.
-If a run stops partway, earlier files have already been rewritten and the rest
-are unchanged; running the same command again completes the job.
-A result whose rename failed is kept and its path printed for recovery.
-Replacements are not forced to disk unless
+so a write error or an externally changed input leaves every file unchanged
+and no file is ever partly written; this needs free space for the whole unique
+output.
+If a run stops partway, files already written are complete and the rest are
+unchanged; running the same command again completes the job.
+A staged result whose rename failed is kept and its path printed for recovery.
+Writes are not forced to disk unless
 .B \-\-write\-through
 is given.
 .PP
-Staging files are named
+With
+.B \-\-stage\-all
+or
+.BR \-f ,
+staging files are named
 .IR file .rling\- pid \- n .tmp.
 Interrupting a run with Ctrl+C, Ctrl+Break, closing the console window,
 SIGINT, SIGTERM or SIGHUP deletes the staging files this run has not yet
@@ -427,20 +436,20 @@ Many-to-many: process only files with these extensions.  Implies
 .BR \-m .
 .TP
 .B \-\-stage\-all
-Many-to-many: write every result and check every original before replacing any
-file.  By default each file is replaced as soon as its own result is written.
+Many-to-many: write every result to a temporary file and check every original
+before replacing any file.  By default each file is written directly.
 Ignored with
 .BR \-f .
 .TP
 .B \-\-write\-through
-Many-to-many: wait until each replacement has reached the disk.
-Slower, especially on network or pooled drives; protects recently replaced
+Many-to-many: wait until each written file has reached the disk.
+Slower, especially on network or pooled drives; protects recently written
 files against power loss.
 .TP
 .BI \-j " count"
 Files handled concurrently, 1 to 256, default 8: remove files are read in
 parallel, and in many-to-many mode the same number of threads scan folders,
-check, read, stage and replace files.
+check, read and write files.
 .TP
 .B \-v
 Verbose: section timings; in many-to-many mode, one line per file instead of progress bars.

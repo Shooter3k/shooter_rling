@@ -14,7 +14,7 @@ struct ManyFile {
     char *path;
     char *temporary;    /* staging file this run created; published only once it exists */
     int replaced;       /* temporary has been renamed over path */
-    int failed_step;    /* 1 write, 2 input changed, 3 rename (per-file rewriting) */
+    int failed_step;    /* overwrite failure: 1 write, 2 input changed, 3 open */
     struct stat original;
     uint64_t start, end;
     int append_newline;
@@ -53,7 +53,7 @@ static int ManyWriteThrough, ManyStageAll;
  * did not create.  Interrupted originals are unchanged; replaced files are
  * complete. */
 static struct ManyFiles *ManyActiveSet;
-static int ManyInterrupted, ManyCreating, ManyCleanupJobs = 8;
+static int ManyInterrupted, ManyCreating, ManyOverwriting, ManyCleanupJobs = 8;
 
 static void many_park(void) {
     for (;;)
@@ -113,9 +113,33 @@ static void many_interrupt_cleanup(void) {
         nanosleep(&ts,NULL);
 #endif
     }
+    /* Files being overwritten in place are finished, so none is left half
+       written; workers take no new file once the flag is set. */
+    if (__atomic_load_n(&ManyOverwriting,__ATOMIC_SEQ_CST)) {
+#ifdef _WIN32
+        fprintf(stderr,"\nInterrupted: finishing the files being written...\n");
+#else
+        static const char msg[] = "\nInterrupted: finishing the files being written...\n";
+        ssize_t ignored = write(2,msg,sizeof(msg)-1);
+        (void)ignored;
+#endif
+        while (__atomic_load_n(&ManyOverwriting,__ATOMIC_SEQ_CST)) {
+#ifdef _WIN32
+            Sleep(10);
+#else
+            struct timespec ts = {0,10000000};
+            nanosleep(&ts,NULL);
+#endif
+        }
+    }
 #ifdef _WIN32
     for (i=0; i<set->count; i++)
         pending += many_unfinished(&set->files[i]);
+    if (!pending) {
+        fprintf(stderr,"Interrupted. Files already written are complete; the others are unchanged. "
+                       "Re-run to finish.\n");
+        return;
+    }
     fprintf(stderr,"\nInterrupted: removing %zu unfinished temporary files...\n",pending);
     {
         struct ManyCleanup c;
@@ -674,26 +698,29 @@ static int many_age_compare(const void *a, const void *b) {
 
 /* Give a staged result the original file's times, so a rewritten file keeps
    its age (and its priority) in later or resumed runs. */
+#if !defined(_WIN32) && !defined(__linux__)
 static int many_restore_times(const struct ManyFile *file, const char *staged) {
-#ifdef _WIN32
-    int ok;
-    HANDLE handle = CreateFileA(staged,FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                NULL,OPEN_EXISTING,0,NULL);
-    if (handle == INVALID_HANDLE_VALUE)
-        return -1;
-    ok = SetFileTime(handle,&file->created,&file->accessed,&file->modified);
-    CloseHandle(handle);
-    return ok ? 0 : -1;
-#elif defined(__linux__)
-    struct timespec times[2];
-    times[0] = file->original.st_atim;
-    times[1] = file->original.st_mtim;
-    return utimensat(AT_FDCWD,staged,times,0);
-#else
     struct utimbuf times;
     times.actime = file->original.st_atime;
     times.modtime = file->original.st_mtime;
     return utime(staged,&times);
+}
+#endif
+
+/* Same as many_restore_times, through an open descriptor (no reopen). */
+static int many_restore_times_fd(const struct ManyFile *file, int fd, const char *path) {
+#ifdef _WIN32
+    (void)path;
+    return SetFileTime((HANDLE)_get_osfhandle(fd),&file->created,&file->accessed,&file->modified) ? 0 : -1;
+#elif defined(__linux__)
+    struct timespec times[2];
+    (void)path;
+    times[0] = file->original.st_atim;
+    times[1] = file->original.st_mtim;
+    return futimens(fd,times);
+#else
+    (void)fd;
+    return many_restore_times(file,path);
 #endif
 }
 
@@ -1714,17 +1741,6 @@ static void many_report(struct ManyFiles *set) {
 #define MANY_WRITE_BUFFER (4*1024*1024)
 #define MANY_DELETED UINT64_C(0x8000000000000000)
 
-/* True when some line ends in CRLF, which the writer would normalise. */
-static int many_has_crlf(const struct ManyFile *file) {
-    const char *p = Fileinmem + file->start, *end = Fileinmem + file->end;
-    while (p < end && (p = memchr(p,'\r',(size_t)(end-p))) != NULL) {
-        if (p+1 < end && p[1] == '\n')
-            return 1;
-        p++;
-    }
-    return 0;
-}
-
 static uint64_t many_count_lines(const struct ManyFile *file) {
     const char *p = Fileinmem + file->start, *end = Fileinmem + file->end;
     uint64_t count = 0;
@@ -1735,31 +1751,23 @@ static uint64_t many_count_lines(const struct ManyFile *file) {
     return count;
 }
 
-/* Writes one file's kept lines to "<path>.rling-<pid>-<n>.tmp".  Files that
-   would come out byte-identical are left alone. */
-static int many_stage_file(struct ManyFile *file, char *buf) {
-    FILE *output = NULL;
-    int fd = -1, saved;
+/* Only files that lose lines are rewritten; the others, including files with
+   CRLF endings or no final newline, are left exactly as they are.
+   -b drops duplicates from Sortlist instead of flagging them, so the input's
+   own line count is the reference. */
+static int many_needs_rewrite(struct ManyFile *file) {
+    file->lines_in = many_count_lines(file);
+    file->rewrite = file->lines_kept < file->lines_in;
+    if (!file->rewrite)
+        file->bytes_out = (uint64_t)file->original.st_size;
+    return file->rewrite;
+}
+
+/* Writes the file's kept lines (LF-terminated) to output, from memory. */
+static int many_write_kept(struct ManyFile *file, FILE *output, char *buf) {
     size_t buffered = 0;
     uint64_t index, kept = 0;
-
-    /* -b drops duplicates from Sortlist instead of flagging them, so the
-       input's own line count is the reference. */
-    file->lines_in = many_count_lines(file);
-    file->rewrite = file->lines_kept < file->lines_in || file->append_newline || many_has_crlf(file);
-    if (!file->rewrite) {
-        file->bytes_out = (uint64_t)file->original.st_size;
-        return 0;
-    }
-    if ((fd = many_create_staging(file,0)) < 0)
-        return -1;
-    output = fdopen(fd,"wb");
-    if (!output) {
-        saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
+    file->bytes_out = 0;
     for (index=file->sl_first; index<file->sl_end; index++) {
         uint64_t raw = (uint64_t)Sortlist[index];
         char *key = (char *)(raw & ~MANY_DELETED), *end;
@@ -1769,19 +1777,19 @@ static int many_stage_file(struct ManyFile *file, char *buf) {
         end = memchr(key,'\n',(size_t)(file->end-(uint64_t)(key-Fileinmem)));
         if (!end) {
             errno = EINVAL;
-            goto failed;
+            return -1;
         }
         length = (size_t)(end-key);
         if (length && key[length-1] == '\r')
             length--;
         if (length+1 > MANY_WRITE_BUFFER-buffered) {
             if (buffered && fwrite(buf,1,buffered,output) != buffered)
-                goto failed;
+                return -1;
             buffered = 0;
         }
         if (length+1 > MANY_WRITE_BUFFER) {
             if (fwrite(key,1,length,output) != length || fputc('\n',output) == EOF)
-                goto failed;
+                return -1;
         } else {
             memcpy(buf+buffered,key,length);
             buffered += length;
@@ -1791,16 +1799,43 @@ static int many_stage_file(struct ManyFile *file, char *buf) {
         kept++;
     }
     if (buffered && fwrite(buf,1,buffered,output) != buffered)
+        return -1;
+    file->lines_kept = kept;
+    return 0;
+}
+
+/* --stage-all: writes one file's kept lines to "<path>.rling-<pid>-<n>.tmp". */
+static int many_stage_file(struct ManyFile *file, char *buf) {
+    FILE *output = NULL;
+    int fd = -1, saved;
+
+    if (!many_needs_rewrite(file))
+        return 0;
+    if ((fd = many_create_staging(file,0)) < 0)
+        return -1;
+    output = fdopen(fd,"wb");
+    if (!output) {
+        saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    if (many_write_kept(file,output,buf))
         goto failed;
 #ifndef _WIN32
     if (fchmod(fd,file->original.st_mode & 0777))
         goto failed;
 #endif
-    if (fclose(output) || many_restore_times(file,file->temporary))
+    if (fflush(output) || many_restore_times_fd(file,fd,file->temporary)) {
+        saved = errno;
+        fclose(output);
+        errno = saved;
         return -1;
-    file->lines_kept = kept;
+    }
+    if (fclose(output))
+        return -1;
     if (ManyVerbose)
-        fprintf(stderr,"Staged %"PRIu64" unique lines for \"%s\"\n",kept,file->path);
+        fprintf(stderr,"Staged %"PRIu64" unique lines for \"%s\"\n",file->lines_kept,file->path);
     return 0;
 
 failed:
@@ -1831,51 +1866,139 @@ static int many_replace_file(struct ManyFile *file, char *scratch) {
     return many_commit_staging(file);
 }
 
-/* Default: write, check and replace one file at a time, like -f does. */
-static int many_rewrite_file(struct ManyFile *file, char *buf) {
-    if (many_stage_file(file,buf)) {
-        file->failed_step = 1;
-        return -1;
+/* Default: like upstream rling's output, each file that loses lines is
+   opened and its kept lines are written straight from memory.  The lines are
+   written over the start of the file and the rest is cut off, so the file
+   keeps its identity, creation time and permissions; its access and
+   modification times are restored through the same handle. */
+static int many_overwrite_file(struct ManyFile *file, char *buf) {
+    FILE *output;
+    int fd, saved;
+#ifdef _WIN32
+    int changed;
+    HANDLE handle;
+    BY_HANDLE_FILE_INFORMATION info;
+#else
+    struct stat now;
+#endif
+    if (!many_needs_rewrite(file))
+        return 0;
+    __atomic_add_fetch(&ManyOverwriting,1,__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&ManyInterrupted,__ATOMIC_SEQ_CST)) {
+        __atomic_sub_fetch(&ManyOverwriting,1,__ATOMIC_SEQ_CST);
+        many_park();
     }
-    if (many_verify_file(file,NULL)) {
+#ifdef _WIN32
+    handle = CreateFileA(file->path,GENERIC_WRITE,FILE_SHARE_READ,NULL,OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        errno = error == ERROR_DISK_FULL ? ENOSPC :
+                error == ERROR_PATH_NOT_FOUND || error == ERROR_FILE_NOT_FOUND ? ENOENT : EACCES;
+        goto failed_open;
+    }
+    changed = !GetFileInformationByHandle(handle,&info) ||
+              (((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow) != (uint64_t)file->original.st_size ||
+              CompareFileTime(&info.ftLastWriteTime,&file->modified) != 0;
+    if (changed || (fd = _open_osfhandle((intptr_t)handle,_O_BINARY)) < 0) {
+        CloseHandle(handle);
+        if (changed) {
+            file->failed_step = 2;
+            errno = 0;
+        } else
+            errno = EMFILE;
+        goto failed_open;
+    }
+#else
+    if ((fd = open(file->path,O_WRONLY)) < 0)
+        goto failed_open;
+    if (fstat(fd,&now) || now.st_size != file->original.st_size ||
+        now.st_mtime != file->original.st_mtime || now.st_ino != file->original.st_ino) {
+        close(fd);
         file->failed_step = 2;
-        return -1;
+        errno = 0;
+        goto failed_open;
     }
-    if (many_replace_file(file,NULL)) {
-        file->failed_step = 3;
-        return -1;
+#endif
+    if (!(output = fdopen(fd,"wb"))) {
+        saved = errno;
+        close(fd);
+        errno = saved;
+        goto failed_open;
     }
+    setvbuf(output,NULL,_IONBF,0);
+    if (many_write_kept(file,output,buf) || fflush(output))
+        goto failed;
+#ifdef _WIN32
+    {
+        LARGE_INTEGER end;
+        end.QuadPart = (LONGLONG)file->bytes_out;
+        if (!SetFilePointerEx(handle,end,NULL,FILE_BEGIN) || !SetEndOfFile(handle) ||
+            !SetFileTime(handle,NULL,&file->accessed,&file->modified) ||
+            (ManyWriteThrough && !FlushFileBuffers(handle))) {
+            errno = GetLastError() == ERROR_DISK_FULL ? ENOSPC : EIO;
+            goto failed;
+        }
+    }
+#else
+    if (ftruncate(fd,(off_t)file->bytes_out) || (ManyWriteThrough && fsync(fd)))
+        goto failed;
+#if defined(__linux__)
+    {
+        struct timespec times[2];
+        times[0] = file->original.st_atim;
+        times[1] = file->original.st_mtim;
+        if (futimens(fd,times))
+            goto failed;
+    }
+#endif
+#endif
+    if (fclose(output)) {
+        output = NULL;
+        goto failed;
+    }
+#if !defined(_WIN32) && !defined(__linux__)
+    if (many_restore_times(file,file->path))
+        goto failed_open;
+#endif
+    file->replaced = 1;
+    __atomic_sub_fetch(&ManyOverwriting,1,__ATOMIC_SEQ_CST);
+    if (ManyVerbose)
+        fprintf(stderr,"Wrote %"PRIu64" unique lines to \"%s\"\n",file->lines_kept,file->path);
     return 0;
+
+failed:
+    saved = errno;
+    if (output)
+        fclose(output);
+    errno = saved;
+    file->failed_step = 1;
+failed_open:
+    __atomic_sub_fetch(&ManyOverwriting,1,__ATOMIC_SEQ_CST);
+    if (!file->failed_step)
+        file->failed_step = 3;
+    return -1;
 }
 
-/* Reports a per-file rewriting failure: originals not yet replaced are
-   unchanged, so unfinished results are removed, except a complete result
-   whose rename failed, which is kept for recovery. */
-static void many_rewrite_failed(struct ManyFiles *set, size_t failed) {
+/* Reports a failure while overwriting.  Files are written one at a time, so
+   all other files are either complete or untouched. */
+static void many_overwrite_failed(struct ManyFiles *set, size_t failed) {
     struct ManyFile *bad = &set->files[failed];
     size_t i, done = 0;
     int saved = errno;
     for (i=0; i<set->count; i++)
         done += set->files[i].replaced;
     if (bad->failed_step == 2)
-        fprintf(stderr,"Input changed during processing: \"%s\"\n",bad->path);
+        fprintf(stderr,"Input changed by another program after it was read; not rewritten: \"%s\"\n",bad->path);
     else if (bad->failed_step == 3)
-        fprintf(stderr,"Cannot replace \"%s\": %s; its result is saved as \"%s\"\n",
-                bad->path,strerror(saved),bad->temporary);
+        fprintf(stderr,"Cannot open \"%s\" for writing: %s; it is unchanged\n",bad->path,strerror(saved));
     else
-        fprintf(stderr,"Cannot write many-to-many output for \"%s\": %s\n",bad->path,strerror(saved));
-    for (i=0; i<set->count; i++) {
-        struct ManyFile *file = &set->files[i];
-        if (file->temporary && !file->replaced && file->failed_step != 3) {
-            remove(file->temporary);
-            file->temporary = NULL;
-        }
-    }
-    fprintf(stderr,"%zu files were already rewritten; the others are unchanged. "
+        fprintf(stderr,"Error writing \"%s\": %s; it may still contain duplicate lines and one "
+                       "partial line where writing stopped.\n",bad->path,strerror(saved));
+    fprintf(stderr,"%zu files were rewritten; the others are unchanged. "
                    "Run the same command again to finish.\n",done);
     fatal_exit();
 }
-
 static void many_write(struct ManyFiles *set, uint64_t lines, int jobs) {
     size_t i, failed;
     uint64_t index = 0;
@@ -1897,9 +2020,9 @@ static void many_write(struct ManyFiles *set, uint64_t lines, int jobs) {
     }
     many_cleanup_begin(set,jobs);
     if (!ManyStageAll) {
-        failed = many_pool(set,jobs,"Rewriting",many_rewrite_file,MANY_WRITE_BUFFER);
+        failed = many_pool(set,jobs,"Writing  ",many_overwrite_file,MANY_WRITE_BUFFER);
         if (failed != SIZE_MAX)
-            many_rewrite_failed(set,failed);
+            many_overwrite_failed(set,failed);
         Write_global = 0;
         for (i=0; i<set->count; i++)
             Write_global += set->files[i].lines_kept;

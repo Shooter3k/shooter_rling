@@ -248,8 +248,8 @@ class ManyToManyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             for args, bars, absent, read in (
                     (("--stage-all",), ("Estimating [", "Reading   [", "Writing   [", "Verifying [", "Replacing ["),
-                     ("Rewriting",), "8,400"),
-                    ((), ("Estimating [", "Reading   [", "Rewriting ["), ("Writing   [", "Verifying ["), "4,201"),
+                     (), "8,400"),
+                    ((), ("Estimating [", "Reading   [", "Writing   ["), ("Verifying [", "Replacing ["), "4,201"),
                     (("-f", "-T", scratch), ("Partitioning [", "Rewriting    ["), (), "4,201")):
                 with self.subTest(args=args):
                     report = self.run_rling(*args, self.folder).stderr.decode()
@@ -289,7 +289,8 @@ class ManyToManyTests(unittest.TestCase):
         self.assertEqual(alone.read_bytes(), b"alone\n")
         self.assertEqual(os.stat(older).st_ino, before[older])
         self.assertEqual(os.stat(alone).st_ino, before[alone])
-        self.assertNotEqual(os.stat(newer).st_ino, before[newer])
+        # rewritten in place, like upstream rling's output: same file
+        self.assertEqual(os.stat(newer).st_ino, before[newer])
 
     def test_ordinary_files_resembling_staging_names_are_processed(self):
         for mode in ([], ["-f"]):
@@ -351,7 +352,7 @@ class ManyToManyTests(unittest.TestCase):
     def test_interrupt_removes_only_this_runs_staging_files(self):
         import signal
         line = b"%08d-padding-to-make-the-files-large-enough\n"
-        for mode in ([], ["-f", "-T", self.folder]):
+        for mode in ([], ["--stage-all"], ["-f", "-T", self.folder]):
             with self.subTest(mode=mode):
                 for path in self.folder.iterdir():
                     path.unlink()
@@ -369,8 +370,14 @@ class ManyToManyTests(unittest.TestCase):
                                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
                 staged = f".rling-{process.pid}-"
+
+                def started():
+                    if mode:
+                        return any(staged in p.name for p in self.folder.iterdir())
+                    # in place: wait until the first file has been rewritten
+                    return any(p.stat().st_size != len(d) for p, d in originals.items())
                 try:
-                    while process.poll() is None and not any(staged in p.name for p in self.folder.iterdir()):
+                    while process.poll() is None and not started():
                         pass
                     if process.poll() is not None:
                         self.skipTest("run finished before it could be interrupted")
@@ -381,7 +388,7 @@ class ManyToManyTests(unittest.TestCase):
                     process.communicate()
                     raise
                 self.assertEqual(process.returncode, 130, stderr.decode(errors="replace"))
-                self.assertIn(b"Interrupted: removing", stderr)
+                self.assertIn(b"Interrupted: removing" if mode else b"Interrupted.", stderr)
                 self.assertEqual([p.name for p in self.folder.iterdir() if staged in p.name], [])
                 self.assertEqual(foreign.read_bytes(), b"foreign\n")
                 self.assertEqual(oldest.read_bytes(), shared)
@@ -422,10 +429,13 @@ class ManyToManyTests(unittest.TestCase):
                 empty = self.file("a.txt", b"")
                 first = self.file("b.txt", b"one\r\n\r\ntwo")
                 second = self.file("c.txt", b"two\n\nthree\r\nthree")
+                third = self.file("d.txt", b"four\r\nfive\r\nfour")
                 self.run_rling("-m", "--file-jobs", jobs, *mode, self.folder / "*.txt")
                 self.assertEqual(empty.read_bytes(), b"")
-                self.assertEqual(first.read_bytes(), b"one\n\ntwo\n")
+                # loses no lines: left exactly as it was
+                self.assertEqual(first.read_bytes(), b"one\r\n\r\ntwo")
                 self.assertEqual(second.read_bytes(), b"three\n")
+                self.assertEqual(third.read_bytes(), b"four\nfive\n")
                 self.assert_no_staging_files()
 
     def test_all_empty_files(self):
@@ -583,7 +593,7 @@ class ManyToManyTests(unittest.TestCase):
         first = self.file("a.txt", line)
         second = self.file("b.txt", line + b"\nlast\n")
         self.run_rling("-m", first, second)
-        self.assertEqual(first.read_bytes(), line + b"\n")
+        self.assertEqual(first.read_bytes(), line)
         self.assertEqual(second.read_bytes(), b"last\n")
 
     def test_existing_single_input_and_concurrent_remove_behavior(self):

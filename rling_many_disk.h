@@ -819,13 +819,11 @@ static uint64_t md_rewrite(struct ManyFile *file, struct MDMerge *merge, uint64_
     if (fchmod(fd,file->original.st_mode & 0777))
         md_stage_abort(file,output,"cannot set permissions on staged output for");
 #endif
+    if (fflush(output) || many_restore_times_fd(file,fd,file->temporary))
+        md_stage_abort(file,output,"cannot copy file times to staged output for");
     if (fclose(output)) {
         unlink(file->temporary);
         md_fail("cannot write staged output for",file->path);
-    }
-    if (many_restore_times(file,file->temporary)) {
-        unlink(file->temporary);
-        md_fail("cannot copy file times to staged output for",file->path);
     }
     if (many_stat(file->path,&now) || now.st_size != file->original.st_size ||
         now.st_mtime != file->original.st_mtime) {
@@ -912,12 +910,9 @@ static void md_partition_worker(void *payload) {
         while (md_next_line(&reader,&line,&len,&newline)) {
             uint64_t h;
             int part;
-            if (!newline)
-                file->rewrite = 1;
-            if (len && line[len-1] == '\r') {
+            (void)newline;
+            if (len && line[len-1] == '\r')
                 len--;
-                file->rewrite = 1;
-            }
             if (len > 0xFFFFFFF0u) {
                 errno = 0;
                 md_fail("a line is longer than 4GB in",file->path);

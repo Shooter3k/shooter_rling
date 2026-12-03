@@ -406,10 +406,17 @@ extern int optopt;
 extern int opterr;
 extern int optreset;
 
-#define RLING_VERSION "1.89-shooter.4"
+#define RLING_VERSION "1.89-shooter.5"
 #define RLING_UPSTREAM_VERSION "1.89"
 /*
  * $Log: rling.c,v $
+ * Shooter release 1.89-shooter.5  2026/12/03
+ * Many-to-many writes like upstream rling's output, in -j threads: each file
+ * that loses lines is opened and its kept lines are written from memory over
+ * it (then the rest is cut off), with no temporary file or rename.  Files
+ * that lose no lines are never opened for writing, even with CRLF endings or
+ * no final newline.  File times are restored through the open handle.
+ *
  * Shooter release 1.89-shooter.4  2026/12/03
  * Many-to-many replaces each file as soon as its own result is written and
  * checked (one "Rewriting" phase, as -f does); --stage-all restores staging
@@ -3159,8 +3166,8 @@ errexit:
 		fprintf(stderr,"Add -f when the files do not fit in memory (disk-backed, uses -M and -T).\n\n");
 		fprintf(stderr,"\t-m, --many-to-many\tKeep each line only once across all matched files\n");
 		fprintf(stderr,"\t-e ext[,ext]\tMany-to-many: only process files with these extensions\n\t\t\t(repeatable, case-insensitive; implies -m), e.g. -e txt,lst\n");
-		fprintf(stderr,"\t--stage-all\tMany-to-many: write and verify every result before\n\t\t\treplacing any file (default: replace each file as soon\n\t\t\tas its result is written)\n");
-		fprintf(stderr,"\t--write-through\tMany-to-many: wait until each replaced file is on\n\t\t\tdisk (slower; safer if power is lost)\n");
+		fprintf(stderr,"\t--stage-all\tMany-to-many: write every result to a temporary file\n\t\t\tand check every input before replacing any file\n\t\t\t(default: write each file directly, like rling output)\n");
+		fprintf(stderr,"\t--write-through\tMany-to-many: wait until each written file is on\n\t\t\tdisk (slower; safer if power is lost)\n");
 		fprintf(stderr,"\t-i\t\tIgnore any error/missing files on remove list\n");
 		fprintf(stderr,"\t-d\t\tRemoves duplicate lines from input (on by default)\n");
 		fprintf(stderr,"\t-D file\t\tWrite duplicates to file\n");
