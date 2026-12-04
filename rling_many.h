@@ -696,6 +696,50 @@ static int many_age_compare(const void *a, const void *b) {
     return many_path_compare(a,b);
 }
 
+/* Returns 1 while the file still has the size and modification time recorded
+   when it was first opened.  On Windows the file is asked three ways: by path,
+   through its directory entry and through an open handle.  Pooled drives such
+   as StableBit DrivePool keep duplicated files on several disks and can answer
+   each way from a different copy whose times differ by a few seconds, so the
+   file counts as changed only when no copy still matches. */
+static int many_unchanged(const struct ManyFile *file) {
+#ifdef _WIN32
+    uint64_t size = (uint64_t)file->original.st_size;
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    WIN32_FIND_DATAA found;
+    BY_HANDLE_FILE_INFORMATION info;
+    HANDLE handle;
+    int same = 0;
+    if (GetFileAttributesExA(file->path,GetFileExInfoStandard,&data) &&
+        (((uint64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow) == size &&
+        !CompareFileTime(&data.ftLastWriteTime,&file->modified))
+        return 1;
+    handle = FindFirstFileA(file->path,&found);
+    if (handle != INVALID_HANDLE_VALUE) {
+        same = (((uint64_t)found.nFileSizeHigh << 32) | found.nFileSizeLow) == size &&
+               !CompareFileTime(&found.ftLastWriteTime,&file->modified);
+        FindClose(handle);
+        if (same)
+            return 1;
+    }
+    handle = CreateFileA(file->path,FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL,OPEN_EXISTING,0,NULL);
+    if (handle != INVALID_HANDLE_VALUE) {
+        same = GetFileInformationByHandle(handle,&info) &&
+               (((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow) == size &&
+               !CompareFileTime(&info.ftLastWriteTime,&file->modified);
+        CloseHandle(handle);
+    }
+    return same;
+#else
+    struct stat now;
+    return !stat(file->path,&now) && now.st_size == file->original.st_size &&
+           now.st_mtime == file->original.st_mtime &&
+           now.st_dev == file->original.st_dev && now.st_ino == file->original.st_ino;
+#endif
+}
+
 /* Give a staged result the original file's times, so a rewritten file keeps
    its age (and its priority) in later or resumed runs. */
 #if !defined(_WIN32) && !defined(__linux__)
@@ -1846,13 +1890,10 @@ failed:
 }
 
 static int many_verify_file(struct ManyFile *file, char *scratch) {
-    struct stat now;
     (void)scratch;
     if (!file->rewrite)
         return 0;
-    if (many_stat(file->path,&now) || now.st_size != file->original.st_size ||
-        now.st_mtime != file->original.st_mtime ||
-        now.st_dev != file->original.st_dev || now.st_ino != file->original.st_ino) {
+    if (!many_unchanged(file)) {
         errno = 0;
         return -1;
     }
@@ -1899,7 +1940,7 @@ static int many_overwrite_file(struct ManyFile *file, char *buf) {
     }
     changed = !GetFileInformationByHandle(handle,&info) ||
               (((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow) != (uint64_t)file->original.st_size ||
-              CompareFileTime(&info.ftLastWriteTime,&file->modified) != 0;
+              (CompareFileTime(&info.ftLastWriteTime,&file->modified) != 0 && !many_unchanged(file));
     if (changed || (fd = _open_osfhandle((intptr_t)handle,_O_BINARY)) < 0) {
         CloseHandle(handle);
         if (changed) {

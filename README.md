@@ -28,8 +28,19 @@ See [What's new in this fork](#whats-new-in-this-fork) for the full list of chan
 
 ## What's new in this fork
 
-### 1.89-shooter.5
+### 1.89-shooter.6
 
+* **No false "input changed" on duplicated pooled drives.** StableBit
+  DrivePool (and similar pools) keep duplicated files on two or more disks,
+  and the copies' modification times can differ by a few seconds. Windows
+  then reports a different time depending on how it is asked (by path, by
+  directory listing or through an open file), because each is answered from a
+  different copy. rling now asks all three ways and treats a file as changed
+  only when **no** copy still has the size and modification time recorded
+  when it was first opened. Previously `-f` mode could stop with
+  `input changed during processing` on an untouched file.
+
+### 1.89-shooter.5
 * **Files are written like upstream rling writes its output, but many at a time.** Each of the `-j` threads opens a file that lost lines and writes its kept lines straight from memory. There is no temporary file, rename or reopen. On a local disk this was about 2.7× faster than 1.89-shooter.4; on network or pooled drives the gain should be larger.
 * **Files that lose no lines are never written**, even if they have CRLF line endings or no final newline (previously these were rewritten in LF form). Only files that actually lose lines change.
 * The phase is now called `Writing` again. `--stage-all` keeps the safer write-everything-first behavior. See [Rewriting modes](#rewriting-modes---stage-all-and---write-through).
@@ -350,7 +361,8 @@ support.
 
 * **Default (one `Writing` phase), like upstream rling's output.** Each of the
   `-j` threads takes the next file that lost lines, opens it, checks that no
-  other program changed it since it was read (size and modification time),
+  other program changed it since it was read (size and modification time;
+  on a duplicated pooled drive, at least one copy must still match),
   writes its kept lines straight from memory over the start of the file, cuts
   off the rest, and restores its modification time. There is no temporary
   file and no rename, the file keeps its identity, creation time and

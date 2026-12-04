@@ -406,10 +406,16 @@ extern int optopt;
 extern int opterr;
 extern int optreset;
 
-#define RLING_VERSION "1.89-shooter.5"
+#define RLING_VERSION "1.89-shooter.6"
 #define RLING_UPSTREAM_VERSION "1.89"
 /*
  * $Log: rling.c,v $
+ * Shooter release 1.89-shooter.6  2026/12/04
+ * Many-to-many "input changed" checks ask Windows by path, by directory
+ * listing and through an open handle, and accept the file if any answer
+ * matches.  Duplicated pooled drives (StableBit DrivePool) answer each way
+ * from a different copy whose times can differ by seconds.
+ *
  * Shooter release 1.89-shooter.5  2026/12/03
  * Many-to-many writes like upstream rling's output, in -j threads: each file
  * that loses lines is opened and its kept lines are written from memory over

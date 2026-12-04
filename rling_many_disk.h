@@ -300,10 +300,10 @@ struct MDReader {
 
 /* Returns 0 for compressed input when allow_skip is set, after marking it skipped. */
 static int md_reader_open(struct MDReader *r, struct ManyFile *file, int allow_skip) {
-    struct stat now;
-    if (many_stat(file->path,&now) || now.st_size != file->original.st_size ||
-        now.st_mtime != file->original.st_mtime)
+    if (!many_unchanged(file)) {
+        errno = 0;
         md_fail("input changed during processing",file->path);
+    }
     r->in = crd_open(file->path);
     if (!r->in)
         md_fail("cannot read input",file->path);
@@ -757,14 +757,12 @@ static uint64_t md_rewrite(struct ManyFile *file, struct MDMerge *merge, uint64_
     size_t len;
     int newline, fd;
     uint64_t seq = file->start, kept = 0;
-    struct stat now;
 
     file->lines_in = file->end - file->start;
     file->lines_kept = file->lines_in;
     file->bytes_out = (uint64_t)file->original.st_size;
     if (!file->rewrite && md_merge_peek(merge) >= file->end) {
-        if (many_stat(file->path,&now) || now.st_size != file->original.st_size ||
-            now.st_mtime != file->original.st_mtime) {
+        if (!many_unchanged(file)) {
             errno = 0;
             md_fail("input changed during processing",file->path);
         }
@@ -825,8 +823,7 @@ static uint64_t md_rewrite(struct ManyFile *file, struct MDMerge *merge, uint64_
         unlink(file->temporary);
         md_fail("cannot write staged output for",file->path);
     }
-    if (many_stat(file->path,&now) || now.st_size != file->original.st_size ||
-        now.st_mtime != file->original.st_mtime) {
+    if (!many_unchanged(file)) {
         unlink(file->temporary);
         errno = 0;
         md_fail("input changed during processing",file->path);
