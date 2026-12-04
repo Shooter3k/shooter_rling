@@ -71,7 +71,16 @@ struct MDState {
     uint64_t worker_budget, duplicates;
     lock *mutex;
     int warned;
+    struct ManyProgress progress;   /* pass 2; guarded by mutex */
 };
+
+#define MD_PROGRESS_CHUNK (64*1024*1024)
+
+static void md_progress_add(struct MDState *st, int64_t bytes, size_t parts) {
+    possess(st->mutex);
+    many_progress_add(&st->progress,bytes,parts);
+    release(st->mutex);
+}
 
 struct MDWorker {
     struct MDState *state;
@@ -454,7 +463,7 @@ static int md_dedupe(struct MDWorker *w, FILE *part, int level) {
     uint64_t mask = 1023, used = 0, arenalen = 0, arenacap = 1 << 20;
     uint64_t *slots = calloc((size_t)(mask+1),sizeof(uint64_t));
     char *arena = malloc((size_t)arenacap), *data;
-    uint64_t seq, start, count = 0, budget;
+    uint64_t seq, start, count = 0, budget, seen = 0, reported = 0;
     uint64_t *drops;
     size_t ndrops = 0, dropcap, nlocal = 0, caplocal = 16, i;
     struct MDSegment *local;
@@ -477,6 +486,13 @@ static int md_dedupe(struct MDWorker *w, FILE *part, int level) {
         int more = md_record_get(&in,&data,&len,&seq);
         uint64_t h, tag, slot, entry;
         int duplicate = 0;
+        if (more) {
+            seen += 12 + (uint64_t)len;
+            if (seen - reported >= MD_PROGRESS_CHUNK) {
+                md_progress_add(st,(int64_t)(seen - reported),0);
+                reported = seen;
+            }
+        }
         if (!more || ndrops == dropcap) {
             if (ndrops) {
                 uint64_t offset;
@@ -568,12 +584,14 @@ static int md_dedupe(struct MDWorker *w, FILE *part, int level) {
     free(in.buf);
     if (!fits) {
         /* Discard this partition's partial drops; they will be redone. */
+        md_progress_add(st,-(int64_t)reported,0);
         free(local);
         w->drops.len = 0;
         if (md_seek(w->drops.f,start))
             md_fail("cannot rewind a drop list",TempPath);
         return 0;
     }
+    md_progress_add(st,(int64_t)(seen - reported),0);
     md_out_flush(&w->drops);
     for (i=0; i<nlocal; i++)
         md_add_segment(st,local[i].f,local[i].offset,local[i].count);
@@ -596,7 +614,8 @@ static void md_process(struct MDWorker *w, FILE *part, uint64_t bytes, int level
     }
     possess(w->state->mutex);
     if (!w->state->warned || MDVerbose)
-        fprintf(stderr,"A %"PRIu64"-byte partition exceeds the per-worker budget; splitting it\n",bytes);
+        fprintf(stderr,"%sA %"PRIu64"-byte partition exceeds the per-worker budget; splitting it\n",
+                w->state->progress.shown && !ManyVerbose ? "\n" : "",bytes);
     w->state->warned = 1;
     release(w->state->mutex);
     for (i=0; i<MD_SPLIT_FANOUT; i++)
@@ -632,6 +651,7 @@ static void md_worker(void *payload) {
         part = st->parts[st->next_part++];
         release(st->mutex);
         md_process(w,part.f,part.bytes,0);
+        md_progress_add(st,0,1);
     }
     md_out_flush(&w->drops);
     if (fflush(w->drops.f))
@@ -1085,10 +1105,12 @@ static void many_disk(struct ManyFiles *set, uint64_t budget, int threads, int j
         workers[t].state = &st;
         md_out_init(&workers[t].drops,md_temp(),MD_IO_BUFFER);
     }
+    many_progress_start_units(&st.progress,"Deduplicating","partitions",st.nparts,partbytes);
     for (t=0; t<threads; t++)
         pool[t] = launch(md_worker,&workers[t]);
     for (t=0; t<threads; t++)
         join(pool[t]);
+    many_progress_end(&st.progress);
     free(pool);
     fprintf(stderr,"Found %"PRIu64" duplicate lines across all files\n",st.duplicates);
 

@@ -406,10 +406,14 @@ extern int optopt;
 extern int opterr;
 extern int optreset;
 
-#define RLING_VERSION "1.89-shooter.6"
+#define RLING_VERSION "1.89-shooter.7"
 #define RLING_UPSTREAM_VERSION "1.89"
 /*
  * $Log: rling.c,v $
+ * Shooter release 1.89-shooter.7  2026/12/04
+ * Disk-backed (-f) many-to-many shows a Deduplicating progress bar (partitions,
+ * temporary bytes processed, rate, ETA) for its second pass.
+ *
  * Shooter release 1.89-shooter.6  2026/12/04
  * Many-to-many "input changed" checks ask Windows by path, by directory
  * listing and through an open handle, and accept the file if any answer

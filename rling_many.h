@@ -422,6 +422,7 @@ static void many_skip_report(void) {
 
 struct ManyProgress {
     const char *label;
+    const char *unit;     /* set: count these instead of files; bar follows bytes */
     size_t files, done;
     uint64_t bytes, bytes_done;
     double start, last;
@@ -473,6 +474,27 @@ static void many_progress_draw(struct ManyProgress *p, double now) {
         sprintf(eta,"%"PRIu64":%02u:%02u",left/3600,(unsigned)(left/60%60),(unsigned)(left%60));
     } else if (frac >= 1)
         strcpy(eta,"0:00:00");
+    if (p->unit) {
+        frac = bfrac > 1 ? 1 : bfrac;
+        strcpy(eta,"--:--:--");
+        if (frac > 0 && frac < 1 && elapsed > 1) {
+            uint64_t left = (uint64_t)(elapsed / frac - elapsed);
+            sprintf(eta,"%"PRIu64":%02u:%02u",left/3600,(unsigned)(left/60%60),(unsigned)(left%60));
+        } else if (frac >= 1)
+            strcpy(eta,"0:00:00");
+        fill = (int)(frac * bar);
+        for (i=0; i<bar; i++)
+            barbuf[i] = i < fill ? '#' : '-';
+        barbuf[bar] = 0;
+        many_size(rate,elapsed > 0 ? (uint64_t)((double)p->bytes_done/elapsed) : 0);
+        fprintf(stderr,"\r%s [%s] %s/%s %s %5.1f%%  %s/%s  %s/s  ETA %s   ",
+                p->label,barbuf,many_num(done,p->done),many_num(files,p->files),p->unit,frac*100,
+                many_size(bdone,p->bytes_done),many_size(btotal,p->bytes),rate,eta);
+        fflush(stderr);
+        p->last = now;
+        p->shown = 1;
+        return;
+    }
     fill = (int)(ffrac * bar);
     for (i=0; i<bar; i++)
         barbuf[i] = i < fill ? '#' : '-';
@@ -496,6 +518,31 @@ static void many_progress_start(struct ManyProgress *p, const char *label, struc
     p->start = p->last = many_now();
     if (!ManyVerbose)
         many_progress_draw(p,p->start);
+}
+
+/* A bar over arbitrary work items (unit names them) whose bytes drive it. */
+static void many_progress_start_units(struct ManyProgress *p, const char *label, const char *unit,
+                                      size_t items, uint64_t bytes) {
+    memset(p,0,sizeof(*p));
+    p->label = label;
+    p->unit = unit;
+    p->files = items;
+    p->bytes = bytes;
+    p->start = p->last = many_now();
+    if (!ManyVerbose)
+        many_progress_draw(p,p->start);
+}
+
+/* Callers serialise calls.  bytes may be negative when work is redone. */
+static void many_progress_add(struct ManyProgress *p, int64_t bytes, size_t items) {
+    double now;
+    p->bytes_done = bytes < 0 && (uint64_t)-bytes > p->bytes_done ? 0 : p->bytes_done + (uint64_t)bytes;
+    p->done += items;
+    if (ManyVerbose)
+        return;
+    now = many_now();
+    if (now - p->last >= 0.5)
+        many_progress_draw(p,now);
 }
 
 /* Callers serialise calls (they already hold their queue lock). */

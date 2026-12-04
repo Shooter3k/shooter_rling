@@ -28,8 +28,16 @@ See [What's new in this fork](#whats-new-in-this-fork) for the full list of chan
 
 ## What's new in this fork
 
-### 1.89-shooter.6
+### 1.89-shooter.7
 
+* **Progress for `-f` deduplication.** After `Partitioned ... lines`, disk-backed
+  mode used to run its deduplication pass silently, which can take hours on
+  large sets. It now shows a `Deduplicating` bar with partitions done, bytes of
+  temporary data processed, rate and ETA. If a partition is too large and is
+  split, the bytes already counted for it are taken back, so the bar stays
+  accurate.
+
+### 1.89-shooter.6
 * **No false "input changed" on duplicated pooled drives.** StableBit
   DrivePool (and similar pools) keep duplicated files on two or more disks,
   and the copies' modification times can differ by a few seconds. Windows
@@ -78,7 +86,7 @@ See [What's new in this fork](#whats-new-in-this-fork) for the full list of chan
 * Faster large-file handling and native Windows build fixes.
 
 **Usability**
-* A progress bar for each phase (Scanning, Checking, Estimating, Reading or Partitioning, Writing; plus Verifying and Replacing with `--stage-all`; Rewriting with `-f`) with counts, bytes, rate and ETA. `-v` prints one line per file instead.
+* A progress bar for each phase (Scanning, Checking, Estimating, Reading or Partitioning, Writing; plus Verifying and Replacing with `--stage-all`; Deduplicating and Rewriting with `-f`) with counts, bytes, rate and ETA. `-v` prints one line per file instead.
 * Windows: long paths (over 260 characters) and Unicode file names work, through an embedded application manifest (UTF-8 code page, Windows 10 1903 or later).
 * `-V` / `--version` reports the fork version and the upstream base.
 * A Python test suite in `tests/` (`make test`, or `python -B -m unittest discover -s tests`).
@@ -348,7 +356,9 @@ or `--file-jobs 16` for sixteen readers, or `-j 1` for sequential reads. Readers
 write into separate slices of the shared input buffer, so concurrency does not
 require a second copy of the dataset or change which duplicate survives.
 Each phase (estimating, reading or partitioning, writing or rewriting,
-replacing) shows a progress bar with files, bytes, rate and ETA. Add `-v` to
+replacing) shows a progress bar with files, bytes, rate and ETA. In `-f` mode
+the `Deduplicating` bar counts partitions and the bytes of temporary data
+processed (bytes per second instead of files per second). Add `-v` to
 print one line per file instead. Files are sampled for the estimate, so large
 sets do not need a full pre-read. The `-j` threads also scan folders, check
 each file (identity, compression, final newline) by opening it once, and write
