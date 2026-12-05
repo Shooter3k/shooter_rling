@@ -28,8 +28,18 @@ See [What's new in this fork](#whats-new-in-this-fork) for the full list of chan
 
 ## What's new in this fork
 
-### 1.89-shooter.7
+### 1.89-shooter.8
 
+* **No long silent pause after `Scanning` on huge sets.** The file list was
+  sorted (by path, then by identity, then by age) on one thread with the C
+  runtime's `qsort` and locale-aware `_stricmp`, moving ~200-byte records. With
+  100 million files this ran for a very long time at one CPU core with no
+  output, looking hung. Sorting now uses the `-j` threads (`qsort_mt`), sorts
+  pointers and moves each record once, and compares paths without the locale
+  lookup (same order as before). About 7x faster on 10 million paths; a
+  `Sorting N files by path ... X seconds` line is shown for large sets.
+
+### 1.89-shooter.7
 * **Progress for `-f` deduplication.** After `Partitioned ... lines`, disk-backed
   mode used to run its deduplication pass silently, which can take hours on
   large sets. It now shows a `Deduplicating` bar with partitions done, bytes of

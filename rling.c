@@ -406,10 +406,15 @@ extern int optopt;
 extern int opterr;
 extern int optreset;
 
-#define RLING_VERSION "1.89-shooter.7"
+#define RLING_VERSION "1.89-shooter.8"
 #define RLING_UPSTREAM_VERSION "1.89"
 /*
  * $Log: rling.c,v $
+ * Shooter release 1.89-shooter.8  2026/12/04
+ * Many-to-many file lists are sorted in parallel with qsort_mt (pointer sort,
+ * then one move per record) with a locale-free case-insensitive path compare.
+ * 100M-file sets previously sat silent for hours in msvcrt qsort/_stricmp.
+ *
  * Shooter release 1.89-shooter.7  2026/12/04
  * Disk-backed (-f) many-to-many shows a Deduplicating progress bar (partitions,
  * temporary bytes processed, rate, ETA) for its second pass.

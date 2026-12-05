@@ -726,13 +726,49 @@ static int many_extension_wanted(const char *path) {
     return 0;
 }
 
+/* Same order as _stricmp in the C locale (rling never calls setlocale), but
+   without msvcrt's per-call locale lookup, which dominated sorting 100M paths. */
+static int many_path_order(const char *a, const char *b) {
+#ifdef _WIN32
+    for (;;) {
+        unsigned char x = (unsigned char)*a++, y = (unsigned char)*b++;
+        if (x != y) {
+            if (x >= 'A' && x <= 'Z')
+                x += 'a' - 'A';
+            if (y >= 'A' && y <= 'Z')
+                y += 'a' - 'A';
+            if (x != y)
+                return x < y ? -1 : 1;
+        }
+        if (!x)
+            return 0;
+    }
+#else
+    return strcmp(a,b);
+#endif
+}
+
 static int many_path_compare(const void *a, const void *b) {
     const struct ManyFile *left = a, *right = b;
-#ifdef _WIN32
-    return _stricmp(left->path,right->path);
-#else
-    return strcmp(left->path,right->path);
-#endif
+    return many_path_order(left->path,right->path);
+}
+
+/* -j threads for sorting file lists (set by many_collect). */
+static int ManySortJobs = 1;
+
+static void many_sort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *)) {
+    int forkelem = 65536;
+    if ((size_t)forkelem > n)
+        forkelem = (int)(n/2);
+    if (forkelem < 1024)
+        forkelem = 1024;
+    if (n < 2)
+        return;
+    qsort_mt(base,n,size,cmp,ManySortJobs,forkelem);
+}
+
+static int many_ptr_path_compare(const void *a, const void *b) {
+    return many_path_compare(*(const struct ManyFile * const *)a,*(const struct ManyFile * const *)b);
 }
 
 /* Oldest file first, so it keeps each shared line; path order breaks ties. */
@@ -741,6 +777,40 @@ static int many_age_compare(const void *a, const void *b) {
     if (left->age != right->age)
         return left->age < right->age ? -1 : 1;
     return many_path_compare(a,b);
+}
+
+static int many_ptr_age_compare(const void *a, const void *b) {
+    return many_age_compare(*(const struct ManyFile * const *)a,*(const struct ManyFile * const *)b);
+}
+
+/* Sorts the (large) file records in parallel by sorting pointers to them,
+   then moves each record once. */
+static void many_sort_files(struct ManyFiles *set, int (*cmp)(const void *, const void *), const char *what) {
+    struct ManyFile **order, *sorted;
+    size_t i, n = set->count;
+    char count[32];
+    double start = many_now();
+    if (n < 2)
+        return;
+    order = malloc(n*sizeof(*order));
+    sorted = malloc(n*sizeof(*sorted));
+    if (!order || !sorted) {
+        fprintf(stderr,"Cannot allocate many-to-many file list\n");
+        fatal_exit();
+    }
+    if (n >= 100000)
+        fprintf(stderr,"Sorting %s files by %s ...",many_num(count,(uint64_t)n),what);
+    for (i=0; i<n; i++)
+        order[i] = &set->files[i];
+    many_sort(order,n,sizeof(*order),cmp);
+    for (i=0; i<n; i++)
+        sorted[i] = *order[i];
+    free(order);
+    free(set->files);
+    set->files = sorted;
+    set->capacity = n;
+    if (n >= 100000)
+        fprintf(stderr," %.1f seconds\n",many_now()-start);
 }
 
 /* Returns 1 while the file still has the size and modification time recorded
@@ -1472,7 +1542,8 @@ static void many_collect(struct ManyFiles *set, int argc, char **argv, int jobs)
                                     : "No regular files matched the many-to-many inputs\n");
         fatal_exit();
     }
-    qsort(set->files,set->count,sizeof(*set->files),many_path_compare);
+    ManySortJobs = jobs < 1 ? 1 : jobs;
+    many_sort_files(set,many_ptr_path_compare,"path");
     for (source=0,target=0; source<set->count; source++) {
         if (target && !many_path_compare(&set->files[target-1],&set->files[source])) {
             free(set->files[source].path);
@@ -1494,7 +1565,7 @@ static void many_collect(struct ManyFiles *set, int argc, char **argv, int jobs)
         for (source=0; source<set->count; source++)
             order[source] = source;
         ManyIdentityFiles = set->files;
-        qsort(order,set->count,sizeof(*order),many_identity_compare);
+        many_sort(order,set->count,sizeof(*order),many_identity_compare);
         for (source=1; source<set->count; source++) {
             struct ManyFile *first = &set->files[order[source-1]], *next = &set->files[order[source]];
             if (!many_file_key_compare(first,next)) {
@@ -1521,7 +1592,7 @@ static void many_collect(struct ManyFiles *set, int argc, char **argv, int jobs)
         many_report(set);
         exit(2);
     }
-    qsort(set->files,set->count,sizeof(*set->files),many_age_compare);
+    many_sort_files(set,many_ptr_age_compare,"age");
 }
 
 struct ManyReadQueue {
@@ -1655,7 +1726,7 @@ static uint64_t many_read(struct ManyFiles *set, int concurrency) {
     for (i=0; i<set->count; i++)
         queue.order[i] = i;
     ManyIdentityFiles = set->files;
-    qsort(queue.order,set->count,sizeof(*queue.order),many_size_descending);
+    many_sort(queue.order,set->count,sizeof(*queue.order),many_size_descending);
     fprintf(stderr,"Reading %zu many-to-many files with %d concurrent readers\n",set->count,concurrency);
     many_progress_start(&queue.progress,"Reading  ",set);
     for (i=0; i<(size_t)concurrency; i++)
@@ -1764,7 +1835,9 @@ static int many_removed_descending(const void *a, const void *b) {
     const struct ManyFile *left = *(const struct ManyFile * const *)a;
     const struct ManyFile *right = *(const struct ManyFile * const *)b;
     uint64_t lr = left->lines_in - left->lines_kept, rr = right->lines_in - right->lines_kept;
-    return lr < rr ? 1 : lr > rr ? -1 : 0;
+    if (lr != rr)
+        return lr < rr ? 1 : -1;
+    return left < right ? -1 : left > right;
 }
 
 static double many_percent(uint64_t part, uint64_t whole) {
@@ -1819,7 +1892,7 @@ static void many_report(struct ManyFiles *set) {
     }
     for (i=0; i<set->count; i++)
         order[i] = &set->files[i];
-    qsort(order,set->count,sizeof(*order),many_removed_descending);
+    many_sort(order,set->count,sizeof(*order),many_removed_descending);
     fprintf(stderr,"  Most lines removed:\n");
     for (shown=0; shown<10 && shown<set->count && order[shown]->lines_kept < order[shown]->lines_in; shown++) {
         fprintf(stderr,"    %15s",commify(order[shown]->lines_in-order[shown]->lines_kept));

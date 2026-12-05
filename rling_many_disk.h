@@ -1067,7 +1067,7 @@ static void many_disk(struct ManyFiles *set, uint64_t budget, int threads, int j
     for (i=0; i<set->count; i++)
         pass1.order[i] = i;
     ManyIdentityFiles = set->files;
-    qsort(pass1.order,set->count,sizeof(*pass1.order),many_size_descending);
+    many_sort(pass1.order,set->count,sizeof(*pass1.order),many_size_descending);
     pool = md_alloc((size_t)jobs * sizeof(*pool));
     many_progress_start(&pass1.progress,"Partitioning",set);
     for (t=0; t<jobs; t++)
