@@ -406,10 +406,15 @@ extern int optopt;
 extern int opterr;
 extern int optreset;
 
-#define RLING_VERSION "1.89-shooter.9"
+#define RLING_VERSION "1.89-shooter.10"
 #define RLING_UPSTREAM_VERSION "1.89"
 /*
  * $Log: rling.c,v $
+ * Shooter release 1.89-shooter.10  2026/12/04
+ * Disk-backed (-f) many-to-many rewrites files on the -j threads.  The main
+ * thread merges the drop lists and queues each file with its own drops; the
+ * queue is bounded by the memory budget.  About 3x faster locally.
+ *
  * Shooter release 1.89-shooter.9  2026/12/04
  * Disk-backed (-f) many-to-many gives each file a sequence range as long as
  * its size instead of 24 file bits + 40 line bits, removing the 16,777,215

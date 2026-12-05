@@ -16,7 +16,7 @@
 .\" Revision 1.1  2026/08/29 16:30:16  dlr
 .\" Initial revision: rling(1) man page. Four processing modes with their memory tradeoffs, all 17 options including -v and -T, and the -M no-effect-outside--2 caveat.
 .\"
-.TH RLING 1 "2026-12-04" "rling 1.89-shooter.9" "Password Recovery"
+.TH RLING 1 "2026-12-04" "rling 1.89-shooter.10" "Password Recovery"
 .SH NAME
 rling \- remove, intersect, deduplicate and analyse line-oriented lists
 .SH SYNOPSIS
@@ -242,8 +242,9 @@ directory; up to eight
 workers deduplicate each partition within the
 .B \-M
 budget (default half of physical RAM), splitting any partition that does not
-fit; and every file is then streamed again, one at a time, and replaced as soon
-as it is done.
+fit; and every file is then streamed again by the
+.B \-j
+threads and replaced as soon as it is done.
 Temporary space can reach about three times the input size.
 An interrupted run can simply be repeated to finish the set.
 .B \-b

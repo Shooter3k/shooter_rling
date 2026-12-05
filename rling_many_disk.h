@@ -771,26 +771,29 @@ static void md_stage_abort(struct ManyFile *file, FILE *output, const char *why)
     md_fail(why,file->path);
 }
 
-static uint64_t md_rewrite(struct ManyFile *file, struct MDMerge *merge, uint64_t *rewritten) {
+/* Rewrites one file without its dropped lines (drops: this file's sequence
+   numbers to drop, ascending).  Run by the -j rewrite threads; returns 1 if
+   the file was rewritten. */
+static int md_rewrite(struct ManyFile *file, const uint64_t *drops, size_t ndrops) {
     struct MDReader reader;
     struct MDOut out;
     FILE *output;
     char *line;
-    size_t len;
+    size_t len, d = 0;
     int newline, fd;
     uint64_t seq = file->start, kept = 0;
 
     file->lines_in = file->end - file->start;
     file->lines_kept = file->lines_in;
     file->bytes_out = (uint64_t)file->original.st_size;
-    if (!file->rewrite && md_merge_peek(merge) >= file->end) {
+    if (!file->rewrite && !ndrops) {
         if (!many_unchanged(file)) {
             errno = 0;
             md_fail("input changed during processing",file->path);
         }
         if (MDVerbose)
             fprintf(stderr,"Unchanged \"%s\"\n",file->path);
-        return file->end - file->start;
+        return 0;
     }
     md_reader_open(&reader,file,0);
     output = md_stage_open(file,&fd);
@@ -804,8 +807,8 @@ static uint64_t md_rewrite(struct ManyFile *file, struct MDMerge *merge, uint64_
             errno = 0;
             md_stage_abort(file,output,"input changed during processing");
         }
-        if (md_merge_peek(merge) == seq) {
-            md_merge_pop(merge);
+        if (d < ndrops && drops[d] == seq) {
+            d++;
         } else {
             if (len && line[len-1] == '\r')
                 len--;
@@ -831,7 +834,7 @@ static uint64_t md_rewrite(struct ManyFile *file, struct MDMerge *merge, uint64_
     if (out.len && fwrite(out.buf,1,out.len,output) != out.len)
         md_stage_abort(file,output,"cannot write staged output for");
     free(out.buf);
-    if (seq != file->end || md_merge_peek(merge) < file->end) {
+    if (seq != file->end || d != ndrops) {
         errno = 0;
         md_stage_abort(file,output,"input changed during processing");
     }
@@ -856,11 +859,136 @@ static uint64_t md_rewrite(struct ManyFile *file, struct MDMerge *merge, uint64_
         fatal_exit();
     }
     file->lines_kept = kept;
-    (*rewritten)++;
     if (MDVerbose)
         fprintf(stderr,"Rewrote \"%s\": kept %"PRIu64" of %"PRIu64" lines\n",
             file->path,kept,file->end-file->start);
-    return kept;
+    return 1;
+}
+
+/* Pass 3 runs the per-file work on -j threads: the main thread merges the
+ * drop lists in file order and queues each file with its own drops.  "room"
+ * bounds the queue (one unit per file plus one per 64KB of drops). */
+#define MD_ROOM_UNIT 65536
+
+struct MDJob {
+    struct MDJob *next;
+    struct ManyFile *file;   /* NULL: no more work */
+    uint64_t *drops;
+    size_t ndrops;
+    long cost;
+};
+
+struct MDRewriteQueue {
+    struct MDJob *head, *tail;
+    lock *items;     /* value: jobs queued; also guards head/tail */
+    lock *room;      /* value: free units */
+    lock *mutex;     /* progress and counters */
+    struct ManyProgress progress;
+    uint64_t rewritten;
+};
+
+static void md_queue_push(struct MDRewriteQueue *q, struct MDJob *job) {
+    possess(q->room);
+    wait_for(q->room,TO_BE_MORE_THAN,job->cost-1);
+    twist(q->room,BY,-job->cost);
+    possess(q->items);
+    job->next = NULL;
+    if (q->tail)
+        q->tail->next = job;
+    else
+        q->head = job;
+    q->tail = job;
+    twist(q->items,BY,1);
+}
+
+static void md_rewrite_worker(void *payload) {
+    struct MDRewriteQueue *q = payload;
+    for (;;) {
+        struct MDJob *job;
+        int done;
+        possess(q->items);
+        wait_for(q->items,NOT_TO_BE,0);
+        job = q->head;
+        q->head = job->next;
+        if (!q->head)
+            q->tail = NULL;
+        twist(q->items,BY,-1);
+        if (!job->file) {
+            free(job);
+            return;
+        }
+        done = md_rewrite(job->file,job->drops,job->ndrops);
+        possess(q->mutex);
+        q->rewritten += (uint64_t)done;
+        many_progress_step(&q->progress,job->file);
+        release(q->mutex);
+        possess(q->room);
+        twist(q->room,BY,job->cost);
+        free(job->drops);
+        free(job);
+    }
+}
+
+static void md_rewrite_all(struct ManyFiles *set, struct MDMerge *merge, int jobs, uint64_t budget) {
+    struct MDRewriteQueue q;
+    thread **pool;
+    long capacity;
+    size_t i;
+    int t;
+    uint64_t units = budget / 4 / MD_ROOM_UNIT + (uint64_t)jobs * 16;
+    if (units > 0x7FFFFFFF)
+        units = 0x7FFFFFFF;
+    capacity = (long)units;
+    memset(&q,0,sizeof(q));
+    q.items = new_lock(0);
+    q.room = new_lock(capacity);
+    q.mutex = new_lock(0);
+    if (!q.items || !q.room || !q.mutex)
+        md_fail("cannot create locks",NULL);
+    pool = md_alloc((size_t)jobs * sizeof(*pool));
+    many_progress_start(&q.progress,"Rewriting   ",set);
+    for (t=0; t<jobs; t++)
+        pool[t] = launch(md_rewrite_worker,&q);
+    for (i=0; i<set->count; i++) {
+        struct ManyFile *file = &set->files[i];
+        struct MDJob *job = md_alloc(sizeof(*job));
+        size_t cap = 0;
+        uint64_t cost;
+        if (md_merge_peek(merge) < file->start) {
+            errno = 0;
+            md_fail("drop lists did not match the inputs",NULL);
+        }
+        job->file = file;
+        job->drops = NULL;
+        job->ndrops = 0;
+        while (md_merge_peek(merge) < file->end) {
+            if (job->ndrops == cap) {
+                uint64_t *bigger;
+                cap = cap ? cap*2 : 16;
+                bigger = realloc(job->drops,cap*sizeof(*bigger));
+                if (!bigger)
+                    md_fail("cannot allocate a drop list",NULL);
+                job->drops = bigger;
+            }
+            job->drops[job->ndrops++] = md_merge_peek(merge);
+            md_merge_pop(merge);
+        }
+        cost = 1 + (uint64_t)job->ndrops * 8 / MD_ROOM_UNIT;
+        job->cost = cost > (uint64_t)capacity ? capacity : (long)cost;
+        md_queue_push(&q,job);
+    }
+    for (t=0; t<jobs; t++) {
+        struct MDJob *stop = md_alloc(sizeof(*stop));
+        memset(stop,0,sizeof(*stop));
+        md_queue_push(&q,stop);
+    }
+    for (t=0; t<jobs; t++)
+        join(pool[t]);
+    many_progress_end(&q.progress);
+    free(pool);
+    free_lock(q.items);
+    free_lock(q.room);
+    free_lock(q.mutex);
 }
 
 /* ---- pass 1: partition files concurrently -------------------------------- */
@@ -984,10 +1112,9 @@ static void many_disk(struct ManyFiles *set, uint64_t budget, int threads, int j
     struct MDWorker *workers;
     struct MDMerge merge;
     struct MDPass1 pass1;
-    struct ManyProgress rewrite_progress;
     thread **pool;
     size_t i;
-    uint64_t total = 0, lines = 0, kept = 0, rewritten = 0, bufsize, partbytes = 0;
+    uint64_t total = 0, lines = 0, kept = 0, bufsize, partbytes = 0;
     int nparts, t;
 
     memset(&st,0,sizeof(st));
@@ -1042,7 +1169,7 @@ static void many_disk(struct ManyFiles *set, uint64_t budget, int threads, int j
                    " bytes, %d partitions, %d readers, %d workers\n",
             set->count,total,budget,nparts,jobs,threads);
     fprintf(stderr,"Temporary directory \"%s\" may need up to %"PRIu64" bytes free, plus room\n"
-                   "beside each input for one rewritten copy at a time\n",TempPath,total*3);
+                   "beside the inputs for up to %d rewritten copies at a time\n",TempPath,total*3,jobs);
 
     /* Pass 1 */
     outs = md_alloc((size_t)nparts * sizeof(*outs));
@@ -1120,12 +1247,9 @@ static void many_disk(struct ManyFiles *set, uint64_t budget, int threads, int j
     md_merge_init(&merge,&st,budget);
     many_cleanup_begin(set,jobs);
     MDRewriting = 1;
-    many_progress_start(&rewrite_progress,"Rewriting   ",set);
-    for (i=0; i<set->count; i++) {
-        kept += md_rewrite(&set->files[i],&merge,&rewritten);
-        many_progress_step(&rewrite_progress,&set->files[i]);
-    }
-    many_progress_end(&rewrite_progress);
+    md_rewrite_all(set,&merge,jobs,budget);
+    for (i=0; i<set->count; i++)
+        kept += set->files[i].lines_kept;
     if (merge.size) {
         errno = 0;
         md_fail("drop lists did not match the inputs",NULL);

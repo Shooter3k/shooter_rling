@@ -28,6 +28,15 @@ See [What's new in this fork](#whats-new-in-this-fork) for the full list of chan
 
 ## What's new in this fork
 
+### 1.89-shooter.10
+
+- The `-f` (disk-backed) **Rewriting** phase now uses the `-j` threads. The
+  main thread merges the drop lists in age order and hands each file, with its
+  own drops, to a rewrite thread; the queue is bounded by the memory budget.
+  Locally this went from about 621 to 2,020 files/s with identical output; on
+  slow pooled drives, where each file waits on several round trips, the gain
+  grows with `-j`. Up to `-j` staged copies can exist at once.
+
 ### 1.89-shooter.9
 
 * **`-f` mode has no file-count limit.** Disk-backed mode numbered lines as
@@ -488,8 +497,8 @@ and temporary disk space instead of holding the whole set in RAM:
    go to sorted drop lists.
    A partition whose distinct lines do not fit is split again with a new hash
    seed.
-3. The drop lists are merged while each file is streamed again, one at a time
-   in age order. Each file is
+3. The drop lists are merged in age order on one thread, and each file is
+   handed with its own drops to one of the `-j` rewrite threads. Each file is
    staged beside itself and replaced as soon as it is finished, because the
    file is read and written in the same pass. Files with nothing to remove are
    not touched.
@@ -501,7 +510,7 @@ system's write cache cannot fill RAM outside this budget (the final rename
 waits for the disk only with `--write-through`).
 `-T` sets the temporary directory (default: the current directory). Temporary
 space can reach about three times the input size for very short lines, and each
-file needs room for one rewritten copy at a time. Partition files in `-T` are
+up to `-j` rewritten copies can exist beside their inputs at once. Partition files in `-T` are
 deleted automatically, even if rling is killed; staging files beside inputs are
 cleaned up as described in
 [Temporary files and interrupted runs](#temporary-files-and-interrupted-runs).
