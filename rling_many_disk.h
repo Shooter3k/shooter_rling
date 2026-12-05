@@ -90,6 +90,7 @@ struct MDWorker {
 static uint64_t MDSerial;
 static int MDVerbose;
 static lock *MDNameLock;
+static volatile int MDRewriting;    /* pass 3 has started changing files */
 
 /* Callers clear errno for logical (non-I/O) failures. */
 static void md_fail(const char *what, const char *path) {
@@ -99,7 +100,8 @@ static void md_fail(const char *what, const char *path) {
         fprintf(stderr," \"%s\"",path);
     if (saved)
         fprintf(stderr,": %s",strerror(saved));
-    fprintf(stderr,"\nFiles already rewritten are complete; re-running finishes the set.\n");
+    fprintf(stderr,MDRewriting ? "\nFiles already rewritten are complete; re-running finishes the set.\n"
+                               : "\nNo files were changed.\n");
     fatal_exit();
 }
 
@@ -863,10 +865,10 @@ static uint64_t md_rewrite(struct ManyFile *file, struct MDMerge *merge, uint64_
 
 /* ---- pass 1: partition files concurrently -------------------------------- */
 
-/* A line's sequence number is its file's position in age order in the high
- * bits and its line number within the file in the low bits, so numbers follow
- * file order however the files are read. */
-#define MD_LINE_BITS 40
+/* A line's sequence number is its file's start plus its line number within
+ * the file.  Files are given consecutive ranges in age order, each as long as
+ * the file's size (a file of N bytes has at most N lines), so numbers follow
+ * file order however the files are read, for any number of files. */
 
 struct MDPass1 {
     struct ManyFiles *set;
@@ -934,9 +936,9 @@ static void md_partition_worker(void *payload) {
                 errno = 0;
                 md_fail("a line is longer than 4GB in",file->path);
             }
-            if (seq - file->start >= (UINT64_C(1) << MD_LINE_BITS)) {
+            if (seq - file->start >= (uint64_t)file->original.st_size) {
                 errno = 0;
-                md_fail("more than 2^40 lines in",file->path);
+                md_fail("input changed during processing",file->path);
             }
             keylen = md_normalise(line,len,&key,&scratch,&scratchcap);
             h = XXH3_64bits(key,keylen);
@@ -1022,10 +1024,7 @@ static void many_disk(struct ManyFiles *set, uint64_t budget, int threads, int j
         jobs = 1;
     if ((size_t)jobs > set->count)
         jobs = (int)set->count;
-    if (set->count > ((size_t)1 << (64 - MD_LINE_BITS)) - 1) {
-        errno = 0;
-        md_fail("too many files for disk-backed mode",NULL);
-    }
+
     /* Half the budget buffers partition output: a quarter shared, a quarter
        split between the readers' local staging buffers. */
     bufsize = budget / 4 / (uint64_t)nparts;
@@ -1054,9 +1053,12 @@ static void many_disk(struct ManyFiles *set, uint64_t budget, int threads, int j
         if (!pass1.locks[t])
             md_fail("cannot create locks",NULL);
     }
-    for (i=0; i<set->count; i++) {
-        set->files[i].start = (uint64_t)i << MD_LINE_BITS;
-        set->files[i].end = set->files[i].start;
+    {
+        uint64_t next = 0;
+        for (i=0; i<set->count; i++) {
+            set->files[i].start = set->files[i].end = next;
+            next += (uint64_t)set->files[i].original.st_size + 1;
+        }
     }
     pass1.set = set;
     pass1.outs = outs;
@@ -1117,6 +1119,7 @@ static void many_disk(struct ManyFiles *set, uint64_t budget, int threads, int j
     /* Pass 3 */
     md_merge_init(&merge,&st,budget);
     many_cleanup_begin(set,jobs);
+    MDRewriting = 1;
     many_progress_start(&rewrite_progress,"Rewriting   ",set);
     for (i=0; i<set->count; i++) {
         kept += md_rewrite(&set->files[i],&merge,&rewritten);

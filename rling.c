@@ -406,10 +406,15 @@ extern int optopt;
 extern int opterr;
 extern int optreset;
 
-#define RLING_VERSION "1.89-shooter.8"
+#define RLING_VERSION "1.89-shooter.9"
 #define RLING_UPSTREAM_VERSION "1.89"
 /*
  * $Log: rling.c,v $
+ * Shooter release 1.89-shooter.9  2026/12/04
+ * Disk-backed (-f) many-to-many gives each file a sequence range as long as
+ * its size instead of 24 file bits + 40 line bits, removing the 16,777,215
+ * file limit ("too many files for disk-backed mode").
+ *
  * Shooter release 1.89-shooter.8  2026/12/04
  * Many-to-many file lists are sorted in parallel with qsort_mt (pointer sort,
  * then one move per record) with a locale-free case-insensitive path compare.

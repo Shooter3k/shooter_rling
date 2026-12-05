@@ -28,8 +28,17 @@ See [What's new in this fork](#whats-new-in-this-fork) for the full list of chan
 
 ## What's new in this fork
 
-### 1.89-shooter.8
+### 1.89-shooter.9
 
+* **`-f` mode has no file-count limit.** Disk-backed mode numbered lines as
+  24 bits of file plus 40 bits of line, so it stopped with
+  `too many files for disk-backed mode` above 16,777,215 files. Each file now
+  gets a range of numbers as long as its size (a file of N bytes has at most N
+  lines), which allows any number of files.
+* A failure before `-f` starts rewriting now says `No files were changed.`
+  instead of `Files already rewritten are complete`.
+
+### 1.89-shooter.8
 * **No long silent pause after `Scanning` on huge sets.** The file list was
   sorted (by path, then by identity, then by age) on one thread with the C
   runtime's `qsort` and locale-aware `_stricmp`, moving ~200-byte records. With
