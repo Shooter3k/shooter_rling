@@ -16,7 +16,7 @@
 .\" Revision 1.1  2026/08/29 16:30:16  dlr
 .\" Initial revision: rling(1) man page. Four processing modes with their memory tradeoffs, all 17 options including -v and -T, and the -M no-effect-outside--2 caveat.
 .\"
-.TH RLING 1 "2026-12-05" "rling 1.89-shooter.11" "Password Recovery"
+.TH RLING 1 "2026-12-06" "rling 1.89-shooter.12" "Password Recovery"
 .SH NAME
 rling \- remove, intersect, deduplicate and analyse line-oriented lists
 .SH SYNOPSIS
@@ -246,6 +246,10 @@ fit; and every file is then streamed again by the
 .B \-j
 threads and replaced as soon as it is done.
 Temporary space can reach about three times the input size.
+On Windows, each partition file reserves its estimated size plus 25% before
+the next partition is created, helping pooled drives distribute the files.
+The reservation is released when the temporary file closes; a partition may
+grow beyond its reservation if needed.
 An interrupted run can simply be repeated to finish the set.
 .B \-b
 and

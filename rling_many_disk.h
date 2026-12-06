@@ -191,6 +191,44 @@ static FILE *md_temp(void) {
     return f;
 }
 
+/* Reserve space before the next temp file is created so DrivePool can place
+   each partition using the pool's updated free-space balance. */
+static void md_reserve_temp(FILE *f, uint64_t reserve) {
+#ifdef _WIN32
+    FILE_ALLOCATION_INFO allocation;
+    HANDLE handle;
+    if (!reserve)
+        return;
+    if (reserve > INT64_MAX) {
+        errno = EFBIG;
+        md_fail("temporary partition reservation is too large",NULL);
+    }
+    handle = (HANDLE)_get_osfhandle(_fileno(f));
+    allocation.AllocationSize.QuadPart = (LONGLONG)reserve;
+    if (!SetFileInformationByHandle(handle,FileAllocationInfo,&allocation,sizeof(allocation))) {
+        errno = GetLastError() == ERROR_DISK_FULL ? ENOSPC : EIO;
+        md_fail("cannot reserve space for temporary partition",TempPath);
+    }
+#else
+    (void)f;
+    (void)reserve;
+#endif
+}
+
+/* Reserve 25% beyond the expected bytes, rounding up across partitions. */
+static uint64_t md_partition_reservation(uint64_t bytes, uint64_t lines, uint64_t parts) {
+    uint64_t expected;
+    if (lines > (UINT64_MAX - bytes) / 12)
+        expected = UINT64_MAX;
+    else
+        expected = bytes + lines * 12;
+    if (expected != UINT64_MAX) {
+        uint64_t extra = expected / 4 + (expected % 4 != 0);
+        expected = extra > UINT64_MAX - expected ? UINT64_MAX : expected + extra;
+    }
+    return expected / parts + (expected % parts != 0);
+}
+
 static void md_out_init(struct MDOut *o, FILE *f, size_t cap) {
     o->f = f;
     o->cap = cap;
@@ -620,8 +658,11 @@ static void md_process(struct MDWorker *w, FILE *part, uint64_t bytes, int level
                 w->state->progress.shown && !ManyVerbose ? "\n" : "",bytes);
     w->state->warned = 1;
     release(w->state->mutex);
-    for (i=0; i<MD_SPLIT_FANOUT; i++)
-        md_out_init(&children[i],md_temp(),MD_IO_BUFFER/4);
+    for (i=0; i<MD_SPLIT_FANOUT; i++) {
+        FILE *child = md_temp();
+        md_reserve_temp(child,md_partition_reservation(bytes,0,MD_SPLIT_FANOUT));
+        md_out_init(&children[i],child,MD_IO_BUFFER/4);
+    }
     rewind(part);
     md_in_init(&in,part);
     while (md_record_get(&in,&data,&len,&seq)) {
@@ -1106,7 +1147,8 @@ static void md_partition_worker(void *payload) {
 
 /* ---- driver ------------------------------------------------------------- */
 
-static void many_disk(struct ManyFiles *set, uint64_t budget, int threads, int jobs, int verbose) {
+static void many_disk(struct ManyFiles *set, uint64_t budget, uint64_t estimated_lines,
+                      int threads, int jobs, int verbose) {
     struct MDState st;
     struct MDOut *outs;
     struct MDWorker *workers;
@@ -1114,7 +1156,7 @@ static void many_disk(struct ManyFiles *set, uint64_t budget, int threads, int j
     struct MDPass1 pass1;
     thread **pool;
     size_t i;
-    uint64_t total = 0, lines = 0, kept = 0, bufsize, partbytes = 0;
+    uint64_t total = 0, lines = 0, kept = 0, bufsize, partbytes = 0, partition_reserve;
     int nparts, t;
 
     memset(&st,0,sizeof(st));
@@ -1164,18 +1206,25 @@ static void many_disk(struct ManyFiles *set, uint64_t budget, int threads, int j
         pass1.localcap = 1024*1024;
     if (pass1.localcap < 16*1024)
         pass1.localcap = 16*1024;
+    partition_reserve = md_partition_reservation(total,estimated_lines,(uint64_t)nparts);
 
     fprintf(stderr,"Disk-backed many-to-many: %zu files, %"PRIu64" bytes, memory budget %"PRIu64
                    " bytes, %d partitions, %d readers, %d workers\n",
             set->count,total,budget,nparts,jobs,threads);
     fprintf(stderr,"Temporary directory \"%s\" may need up to %"PRIu64" bytes free, plus room\n"
                    "beside the inputs for up to %d rewritten copies at a time\n",TempPath,total*3,jobs);
+#ifdef _WIN32
+    fprintf(stderr,"Reserving about %"PRIu64" bytes per partition file (including 25%% headroom)\n",
+            partition_reserve);
+#endif
 
     /* Pass 1 */
     outs = md_alloc((size_t)nparts * sizeof(*outs));
     pass1.locks = md_alloc((size_t)nparts * sizeof(*pass1.locks));
     for (t=0; t<nparts; t++) {
-        md_out_init(&outs[t],md_temp(),(size_t)bufsize);
+        FILE *part = md_temp();
+        md_reserve_temp(part,partition_reserve);
+        md_out_init(&outs[t],part,(size_t)bufsize);
         pass1.locks[t] = new_lock(0);
         if (!pass1.locks[t])
             md_fail("cannot create locks",NULL);

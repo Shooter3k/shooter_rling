@@ -406,10 +406,15 @@ extern int optopt;
 extern int opterr;
 extern int optreset;
 
-#define RLING_VERSION "1.89-shooter.11"
+#define RLING_VERSION "1.89-shooter.12"
 #define RLING_UPSTREAM_VERSION "1.89"
 /*
  * $Log: rling.c,v $
+ * Shooter release 1.89-shooter.12  2026/12/06
+ * Disk-backed many-to-many estimates partition temp space, then reserves each
+ * partition's expected size plus 25% before creating the next file. DrivePool
+ * can place partitions across disks using the updated free-space balance.
+ *
  * Shooter release 1.89-shooter.11  2026/12/05
  * Many-to-many progress ETA uses the last ten minutes of progress and the
  * later of the file and byte projections; averaging the two fractions read
@@ -3137,7 +3142,7 @@ int main(int argc, char **argv) {
     char DBNAME[MDXMAXPATHLEN*2],DBOUT[MDXMAXPATHLEN*2];
     char *qopts;
     int ManyMode = 0, MaxMemSet = 0;
-    uint64_t ManyMemCap = 0;
+    uint64_t ManyMemCap = 0, ManyEstimate = 0;
     struct ManyFiles many = {0};
     char *many_args[] = {"many-to-many inputs","matched files"};
 #ifndef _AIX
@@ -3419,15 +3424,16 @@ errexit:
 	    fatal_exit();
 	}
 	many_collect(&many,argc,argv,RemoveJobs);
+	ManyEstimate = many_estimate_lines(&many);
 	ManyMemCap = MaxMemSet ? MaxMem : md_physical_memory() / 2;
 	if (ProcMode != 2) {
-	    uint64_t bytes = 0, lines = many_estimate_lines(&many), need;
+	    uint64_t bytes = 0, need;
 	    size_t i;
 	    for (i=0; i<many.count; i++)
 		bytes += (uint64_t)many.files[i].original.st_size + 1;
-	    need = many_memory_need(bytes,lines,ProcMode);
+	    need = many_memory_need(bytes,ManyEstimate,ProcMode);
 	    fprintf(stderr,"In-memory many-to-many needs about %s bytes",commify(need));
-	    fprintf(stderr," for ~%s lines",commify(lines));
+	    fprintf(stderr," for ~%s lines",commify(ManyEstimate));
 	    fprintf(stderr," (limit %s bytes",commify(ManyMemCap));
 	    fprintf(stderr,"%s)\n",MaxMemSet ? " from -M" : ", half of RAM; raise with -M");
 	    if (need > ManyMemCap) {
@@ -3436,7 +3442,7 @@ errexit:
 	    }
 	}
 	if (ProcMode == 2) {
-	    many_disk(&many,ManyMemCap,Maxt,RemoveJobs,DoDebug);
+	    many_disk(&many,ManyMemCap,ManyEstimate,Maxt,RemoveJobs,DoDebug);
 	    goto finalexit;
 	}
 	argc = 2;
@@ -4004,7 +4010,7 @@ errexit:
 	Sortlist = NULL;
 	free(Fileinmem);
 	Fileinmem = NULL;
-	many_disk(&many,ManyMemCap,Maxt,RemoveJobs,DoDebug);
+	many_disk(&many,ManyMemCap,ManyEstimate,Maxt,RemoveJobs,DoDebug);
 	goto finalexit;
     }
 

@@ -28,6 +28,14 @@ See [What's new in this fork](#whats-new-in-this-fork) for the full list of chan
 
 ## What's new in this fork
 
+### 1.89-shooter.12
+
+- Disk-backed many-to-many (`-f`) estimates the partition temp size and reserves
+  each partition's share, plus 25% headroom, as soon as the file is created.
+  DrivePool can use that reservation to place successive temp files on disks
+  with more free space instead of putting every initially empty partition on
+  one disk. A partition can still grow beyond its reservation if needed.
+
 ### 1.89-shooter.11
 
 - Progress ETAs are realistic for the tail of small files. The old ETA
@@ -519,10 +527,13 @@ Windows, temporary and rewritten files are written through to disk so the
 system's write cache cannot fill RAM outside this budget (the final rename
 waits for the disk only with `--write-through`).
 `-T` sets the temporary directory (default: the current directory). Temporary
-space can reach about three times the input size for very short lines, and each
-up to `-j` rewritten copies can exist beside their inputs at once. Partition files in `-T` are
-deleted automatically, even if rling is killed; staging files beside inputs are
-cleaned up as described in
+space can reach about three times the input size for very short lines. On
+Windows, each partition file reserves its estimated size plus 25% before the
+next partition is created; the reservation helps DrivePool distribute files
+across disks and is released when the temp file closes. A partition can grow
+beyond its reservation if needed. Up to `-j` rewritten copies can exist beside
+their inputs at once. Partition files in `-T` are deleted automatically, even if
+rling is killed; staging files beside inputs are cleaned up as described in
 [Temporary files and interrupted runs](#temporary-files-and-interrupted-runs).
 Because files are replaced one at a
 time, an interrupted run leaves earlier files finished and later files
