@@ -28,6 +28,13 @@ See [What's new in this fork](#whats-new-in-this-fork) for the full list of chan
 
 ## What's new in this fork
 
+### 1.89-shooter.11
+
+- Progress ETAs are realistic for the tail of small files. The old ETA
+  averaged the file and byte fractions; large files go first, so bytes hit
+  100% early and the ETA said minutes for hours. It now projects files and
+  bytes at their rates over the last ten minutes and shows the later one.
+
 ### 1.89-shooter.10
 
 - The `-f` (disk-backed) **Rewriting** phase now uses the `-j` threads. The
@@ -386,7 +393,10 @@ require a second copy of the dataset or change which duplicate survives.
 Each phase (estimating, reading or partitioning, writing or rewriting,
 replacing) shows a progress bar with files, bytes, rate and ETA. In `-f` mode
 the `Deduplicating` bar counts partitions and the bytes of temporary data
-processed (bytes per second instead of files per second). Add `-v` to
+processed (bytes per second instead of files per second). The ETA projects
+the remaining files and the remaining bytes at their rates over the last ten
+minutes and shows whichever finishes later, so the long tail of small files
+after the large ones is not reported as nearly done. Add `-v` to
 print one line per file instead. Files are sampled for the estimate, so large
 sets do not need a full pre-read. The `-j` threads also scan folders, check
 each file (identity, compression, final newline) by opening it once, and write

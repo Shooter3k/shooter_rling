@@ -420,6 +420,9 @@ static void many_skip_report(void) {
         fprintf(stderr,"    \"%s\"\n",ManySkipped[i]);
 }
 
+#define MANY_ETA_SAMPLES 61
+#define MANY_ETA_STEP 10.0
+
 struct ManyProgress {
     const char *label;
     const char *unit;     /* set: count these instead of files; bar follows bytes */
@@ -427,6 +430,11 @@ struct ManyProgress {
     uint64_t bytes, bytes_done;
     double start, last;
     int shown;
+    /* Recent samples for the ETA, one every MANY_ETA_STEP seconds. */
+    double sample_time[MANY_ETA_SAMPLES];
+    size_t sample_done[MANY_ETA_SAMPLES];
+    uint64_t sample_bytes[MANY_ETA_SAMPLES];
+    int samples, sample_next;
 };
 
 static double many_now(void) {
@@ -460,28 +468,67 @@ static char *many_size(char *out, uint64_t bytes) {
     return out;
 }
 
+/* Remaining time from the last ten minutes of progress.  Large files go
+   first, so bytes finish well before the small files, which each cost a fixed
+   open/close; files and bytes are each projected at their recent rate and the
+   later one wins.  Unit bars (partitions) follow bytes only. */
+static void many_progress_eta(struct ManyProgress *p, double now, char *eta) {
+    double from_time, span, left = -1;
+    size_t from_done;
+    uint64_t from_bytes;
+    int oldest;
+    if (p->samples == 0 || now - p->sample_time[(p->sample_next+MANY_ETA_SAMPLES-1) % MANY_ETA_SAMPLES] >= MANY_ETA_STEP) {
+        p->sample_time[p->sample_next] = now;
+        p->sample_done[p->sample_next] = p->done;
+        p->sample_bytes[p->sample_next] = p->bytes_done;
+        p->sample_next = (p->sample_next + 1) % MANY_ETA_SAMPLES;
+        if (p->samples < MANY_ETA_SAMPLES)
+            p->samples++;
+    }
+    if (p->done >= p->files && (p->unit || p->bytes_done >= p->bytes)) {
+        strcpy(eta,"0:00:00");
+        return;
+    }
+    strcpy(eta,"--:--:--");
+    if (p->samples < MANY_ETA_SAMPLES) {
+        from_time = p->start;
+        from_done = 0;
+        from_bytes = 0;
+    } else {
+        oldest = p->sample_next;
+        from_time = p->sample_time[oldest];
+        from_done = p->sample_done[oldest];
+        from_bytes = p->sample_bytes[oldest];
+    }
+    span = now - from_time;
+    if (span < 1)
+        return;
+    if (p->bytes_done < p->bytes && p->bytes_done > from_bytes)
+        left = (double)(p->bytes - p->bytes_done) * span / (double)(p->bytes_done - from_bytes);
+    if (!p->unit && p->done < p->files) {
+        if (p->done > from_done) {
+            double files_left = (double)(p->files - p->done) * span / (double)(p->done - from_done);
+            if (files_left > left)
+                left = files_left;
+        } else
+            return;     /* no file finished lately: unknown, not nearly done */
+    }
+    if (left >= 0 && left < 3600.0*24*999) {
+        uint64_t s = (uint64_t)left;
+        sprintf(eta,"%"PRIu64":%02u:%02u",s/3600,(unsigned)(s/60%60),(unsigned)(s%60));
+    }
+}
+
 static void many_progress_draw(struct ManyProgress *p, double now) {
-    char done[32], files[32], rate[32], bdone[32], btotal[32], eta[32] = "--:--:--";
+    char done[32], files[32], rate[32], bdone[32], btotal[32], eta[32];
     double elapsed = now - p->start, ffrac, bfrac, frac;
     int bar = 24, fill, i;
     char barbuf[32];
     ffrac = p->files ? (double)p->done / (double)p->files : 1.0;
     bfrac = p->bytes ? (double)p->bytes_done / (double)p->bytes : ffrac;
-    /* Largest files go first, so bytes run ahead of files; average the two. */
-    frac = (ffrac + bfrac) / 2;
-    if (frac > 0 && frac < 1 && elapsed > 1) {
-        uint64_t left = (uint64_t)(elapsed / frac - elapsed);
-        sprintf(eta,"%"PRIu64":%02u:%02u",left/3600,(unsigned)(left/60%60),(unsigned)(left%60));
-    } else if (frac >= 1)
-        strcpy(eta,"0:00:00");
+    many_progress_eta(p,now,eta);
     if (p->unit) {
         frac = bfrac > 1 ? 1 : bfrac;
-        strcpy(eta,"--:--:--");
-        if (frac > 0 && frac < 1 && elapsed > 1) {
-            uint64_t left = (uint64_t)(elapsed / frac - elapsed);
-            sprintf(eta,"%"PRIu64":%02u:%02u",left/3600,(unsigned)(left/60%60),(unsigned)(left%60));
-        } else if (frac >= 1)
-            strcpy(eta,"0:00:00");
         fill = (int)(frac * bar);
         for (i=0; i<bar; i++)
             barbuf[i] = i < fill ? '#' : '-';

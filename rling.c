@@ -406,10 +406,15 @@ extern int optopt;
 extern int opterr;
 extern int optreset;
 
-#define RLING_VERSION "1.89-shooter.10"
+#define RLING_VERSION "1.89-shooter.11"
 #define RLING_UPSTREAM_VERSION "1.89"
 /*
  * $Log: rling.c,v $
+ * Shooter release 1.89-shooter.11  2026/12/05
+ * Many-to-many progress ETA uses the last ten minutes of progress and the
+ * later of the file and byte projections; averaging the two fractions read
+ * near zero for hours while millions of small files were left.
+ *
  * Shooter release 1.89-shooter.10  2026/12/04
  * Disk-backed (-f) many-to-many rewrites files on the -j threads.  The main
  * thread merges the drop lists and queues each file with its own drops; the
