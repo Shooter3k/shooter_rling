@@ -54,7 +54,7 @@ class ManyToManyTests(unittest.TestCase):
 
     def run_rling(self, *args, success=True):
         command = [str(EXE), *map(str, args)]
-        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        with subprocess.Popen(command, cwd=self.folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             try:
                 stdout, stderr = process.communicate(timeout=90)
             except subprocess.TimeoutExpired:
@@ -452,10 +452,155 @@ class ManyToManyTests(unittest.TestCase):
         self.assertEqual(first.read_bytes(), b"z\nx\n")
         self.assertEqual(second.read_bytes(), b"")
 
-    def test_missing_patterns_never_change_files(self):
+    def test_missing_patterns_do_not_stop_valid_files(self):
         first = self.file("a.txt", b"same\nsame\n")
-        self.run_rling("-m", first, self.folder / "missing*.txt", success=False)
-        self.assertEqual(first.read_bytes(), b"same\nsame\n")
+        result = self.run_rling("-m", first, self.folder / "missing*.txt", success=False)
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual(first.read_bytes(), b"same\n")
+        self.assert_no_staging_files()
+
+    def test_long_basename_stages_without_exceeding_component_limit(self):
+        long_file = self.file("a" * 240 + ".txt", b"long\nlong\nshared\n")
+        other = self.file("b.txt", b"other\nother\n")
+        for mode in (("-f",), ("--stage-all",)):
+            with self.subTest(mode=mode):
+                long_file.write_bytes(b"long\nlong\nshared\n")
+                other.write_bytes(b"other\nother\n")
+                self.run_rling(*mode, "-m", long_file, other)
+                self.assertEqual(long_file.read_bytes(), b"long\nshared\n")
+                self.assertEqual(other.read_bytes(), b"other\n")
+                self.assertEqual(list(self.folder.glob(".rling-stage-*.tmp")), [])
+                self.assert_no_staging_files()
+
+    @unittest.skipUnless(os.name == "nt", "Windows sharing violations")
+    def test_locked_input_is_reported_and_other_files_finish(self):
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        bad = self.file("a.txt", b"shared\nbad\nshared\n")
+        good = self.file("b.txt", b"shared\ngood\nshared\n")
+        for mode in ((), ("-f",), ("--stage-all",)):
+            with self.subTest(mode=mode):
+                good.write_bytes(b"shared\ngood\nshared\n")
+                handle = kernel.CreateFileW(str(bad), 0x80000000, 0, None, 3, 0, None)
+                self.assertNotEqual(handle, wintypes.HANDLE(-1).value)
+                try:
+                    result = self.run_rling(*mode, "-m", bad, good, success=False)
+                finally:
+                    kernel.CloseHandle(wintypes.HANDLE(handle))
+                self.assertEqual(result.returncode, 3, result.stderr.decode(errors="replace"))
+                self.assertEqual(bad.read_bytes(), b"shared\nbad\nshared\n")
+                self.assertEqual(good.read_bytes(), b"shared\ngood\n")
+                self.assertIn(b"File/directory errors:    1", result.stderr)
+                self.assert_no_staging_files()
+
+    @unittest.skipUnless(os.name == "nt", "Windows suspended process")
+    def test_staging_failure_continues_and_preserves_original(self):
+        import ctypes
+        from ctypes import wintypes
+        nt = ctypes.WinDLL("ntdll")
+        nt.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        for mode in (("-f",), ("--stage-all",)):
+            with self.subTest(mode=mode):
+                bad = self.file("a.txt", b"shared\nbad\nshared\n")
+                good = self.file("b.txt", b"good\ngood\n")
+                command = [str(EXE), *mode, "-m", "-j", "4", str(bad), str(good)]
+                with subprocess.Popen(command, cwd=self.folder, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, creationflags=4) as process:
+                    blocker = self.folder / f"a.txt.rling-{process.pid}-0.tmp"
+                    try:
+                        blocker.mkdir()
+                        self.assertEqual(nt.NtResumeProcess(wintypes.HANDLE(process._handle)), 0)
+                        stdout, stderr = process.communicate(timeout=90)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.communicate()
+                        blocker.rmdir()
+                self.assertEqual(process.returncode, 3, stderr.decode(errors="replace"))
+                self.assertEqual(bad.read_bytes(), b"shared\nbad\nshared\n")
+                self.assertEqual(good.read_bytes(), b"good\n")
+                log = self.folder / f"rling-errors-{process.pid}.log"
+                self.assertIn("a.txt", log.read_text())
+                self.assertIn(b"File/directory errors:    1", stderr)
+                self.assertIn(b"Duplicate lines removed:  1 ", stderr)
+                self.assert_no_staging_files()
+
+    @unittest.skipUnless(os.name == "nt", "Windows delete sharing")
+    def test_replacement_failure_continues_and_preserves_original(self):
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        for mode in ((), ("-f",), ("--stage-all",)):
+            with self.subTest(mode=mode):
+                bad = self.file("a.txt", b"bad\nbad\n")
+                good = self.file("b.txt", b"good\ngood\n")
+                handle = kernel.CreateFileW(str(bad), 0x80000000, 1, None, 3, 0, None)
+                self.assertNotEqual(handle, wintypes.HANDLE(-1).value)
+                try:
+                    result = self.run_rling(*mode, "-m", "-j", "4", bad, good, success=False)
+                finally:
+                    kernel.CloseHandle(wintypes.HANDLE(handle))
+                self.assertEqual(result.returncode, 3, result.stderr.decode(errors="replace"))
+                self.assertEqual(bad.read_bytes(), b"bad\nbad\n")
+                self.assertEqual(good.read_bytes(), b"good\n")
+                self.assertIn(b"File/directory errors:    1", result.stderr)
+                self.assert_no_staging_files()
+
+    @unittest.skipUnless(os.name == "nt", "Windows byte-range read errors")
+    def test_partial_read_failure_cannot_remove_other_files_keeper(self):
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        # Outside the checking/sampling regions; the first partition buffer
+        # is emitted before the next read hits this locked byte.
+        bad_data = b"shared\n" * 2_000_000
+        for mode in ((), ("-f",)):
+            with self.subTest(mode=mode):
+                bad = self.file("a.txt", bad_data)
+                good = self.file("b.txt", b"shared\ngood\nshared\n")
+                set_creation_time(bad, 1_000_000_000)
+                set_creation_time(good, 2_000_000_000)
+                handle = kernel.CreateFileW(str(bad), 0xC0000000, 7, None, 3, 0, None)
+                self.assertNotEqual(handle, wintypes.HANDLE(-1).value)
+                self.assertTrue(kernel.LockFile(wintypes.HANDLE(handle), 5 * 1024 * 1024, 0, 1, 0))
+                try:
+                    result = self.run_rling(*mode, "-m", "-j", "1", bad, good, success=False)
+                finally:
+                    kernel.CloseHandle(wintypes.HANDLE(handle))
+                self.assertEqual(result.returncode, 3, result.stderr.decode(errors="replace"))
+                self.assertEqual(bad.read_bytes(), bad_data)
+                self.assertEqual(good.read_bytes(), b"shared\ngood\n")
+                self.assertIn(b"File/directory errors:    1", result.stderr)
+                self.assert_no_staging_files()
+
+    @unittest.skipUnless(os.name == "nt", "Windows shared byte-range lock")
+    def test_in_place_write_failure_saves_recovery_and_continues(self):
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        bad = self.file("a.txt", b"bad\nbad\n")
+        good = self.file("b.txt", b"good\ngood\n")
+        handle = kernel.CreateFileW(str(bad), 0x80000000, 7, None, 3, 0, None)
+        self.assertNotEqual(handle, wintypes.HANDLE(-1).value)
+        # A shared byte lock permits reading but denies the in-place write.
+        overlapped = ctypes.create_string_buffer(32)
+        try:
+            self.assertTrue(kernel.LockFileEx(wintypes.HANDLE(handle), 0, 0, 1, 0,
+                                             ctypes.byref(overlapped)))
+            result = self.run_rling("-m", "-T", self.folder, bad, good, success=False)
+        finally:
+            kernel.CloseHandle(wintypes.HANDLE(handle))
+        self.assertEqual(result.returncode, 3, result.stderr.decode(errors="replace"))
+        self.assertEqual(good.read_bytes(), b"good\n")
+        recovery = list(self.folder.glob("rling-recovery-*.txt"))
+        self.assertEqual(len(recovery), 1, result.stderr.decode(errors="replace"))
+        self.assertEqual(recovery[0].read_bytes(), b"bad\n")
+        self.assertIn(b"complete result saved", result.stderr)
         self.assert_no_staging_files()
 
     def test_compressed_in_place_input_is_skipped_and_others_processed(self):

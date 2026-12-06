@@ -62,6 +62,7 @@ typedef struct crd {
     size_t zr;           /* zstd: last decode hint (0 == frame boundary) */
     size_t member_out;   /* gzip/bz2: output produced in current member */
     int had_member;      /* gzip/bz2: >=1 full member decoded */
+    int recover_io, error; /* many-to-many plain input: return read errors */
 } CRD;
 
 static void crd_fatal(CRD *c, const char *why) {
@@ -104,7 +105,13 @@ static void crd_detect(CRD *c) {
      * that dribbles a few bytes per read. */
     while (c->in_len < 16 && !c->fd_eof) {
         ssize_t r = read(c->fd, c->in + c->in_len, sizeof(c->in) - c->in_len);
-        if (r < 0) crd_fatal(c, strerror(errno));
+        if (r < 0) {
+            if (c->recover_io) {
+                c->error = errno ? errno : EIO;
+                return;
+            }
+            crd_fatal(c, strerror(errno));
+        }
         if (r == 0) { c->fd_eof = 1; break; }
         c->in_len += (size_t)r;
     }
@@ -147,6 +154,10 @@ static void crd_detect(CRD *c) {
 static int crd_read(CRD *c, void *buf, size_t len) {
     unsigned char *out = buf;
     if (!c->started) crd_detect(c);
+    if (c->error) {
+        errno = c->error;
+        return -1;
+    }
     if (c->done || len == 0) return 0;
 
     if (c->type == CRD_PLAIN) {
@@ -159,7 +170,13 @@ static int crd_read(CRD *c, void *buf, size_t len) {
         }
         if (got < len && !c->fd_eof) {
             ssize_t n = read(c->fd, out + got, len - got);
-            if (n < 0) crd_fatal(c, strerror(errno));
+            if (n < 0) {
+                if (c->recover_io) {
+                    c->error = errno ? errno : EIO;
+                    return -1;
+                }
+                crd_fatal(c, strerror(errno));
+            }
             if (n == 0) c->fd_eof = 1;
             got += (size_t)n;
         }
@@ -406,10 +423,16 @@ extern int optopt;
 extern int opterr;
 extern int optreset;
 
-#define RLING_VERSION "1.89-shooter.12"
+#define RLING_VERSION "1.89-shooter.13"
 #define RLING_UPSTREAM_VERSION "1.89"
 /*
  * $Log: rling.c,v $
+ * Shooter release 1.89-shooter.13  2026/12/06
+ * Per-file errors no longer terminate many-to-many runs. Log and skip bad
+ * inputs/outputs, exclude failed reads from deduplication, and use compact
+ * staging names for long basenames. Preserve failed direct-write results
+ * separately before continuing.
+ *
  * Shooter release 1.89-shooter.12  2026/12/06
  * Disk-backed many-to-many estimates partition temp space, then reserves each
  * partition's expected size plus 25% before creating the next file. DrivePool
@@ -4623,6 +4646,8 @@ finalexit:
     wtime -= (double) inittime.tv_sec + (double) (inittime.tv_nsec) / 1000000000.0;
     fprintf(stderr,"Total runtime %.4f seconds\n",wtime);
 
+    if (ManyErrorLog)
+        fclose(ManyErrorLog);
 
     if (Workthread) {
 	possess(FreeWaiting);
@@ -4641,7 +4666,7 @@ finalexit:
     }
 
 
-    return(ManySkippedCount ? 2 : 0);
+    return(ManyFailedCount ? 3 : ManySkippedCount ? 2 : 0);
 }
 
 

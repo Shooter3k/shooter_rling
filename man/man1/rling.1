@@ -16,7 +16,7 @@
 .\" Revision 1.1  2026/08/29 16:30:16  dlr
 .\" Initial revision: rling(1) man page. Four processing modes with their memory tradeoffs, all 17 options including -v and -T, and the -M no-effect-outside--2 caveat.
 .\"
-.TH RLING 1 "2026-12-06" "rling 1.89-shooter.12" "Password Recovery"
+.TH RLING 1 "2026-12-06" "rling 1.89-shooter.13" "Password Recovery"
 .SH NAME
 rling \- remove, intersect, deduplicate and analyse line-oriented lists
 .SH SYNOPSIS
@@ -192,12 +192,13 @@ original checked before any file is atomically renamed over (phases
 .B Verifying
 and
 .BR Replacing ),
-so a write error or an externally changed input leaves every file unchanged
-and no file is ever partly written; this needs free space for the whole unique
+so a file with a write or verification error is skipped, leaving its original
+untouched, while the other results are still replaced. No original is partly
+written; this needs free space for the whole unique
 output.
 If a run stops partway, files already written are complete and the rest are
 unchanged; running the same command again completes the job.
-A staged result whose rename failed is kept and its path printed for recovery.
+A staged result whose rename failed is discarded; the original stays intact.
 Writes are not forced to disk unless
 .B \-\-write\-through
 is given.
@@ -208,6 +209,9 @@ or
 .BR \-f ,
 staging files are named
 .IR file .rling\- pid \- n .tmp.
+Long basenames use
+.IR .rling-stage- pid \- serial \- n .tmp
+in the same directory instead.
 Interrupting a run with Ctrl+C, Ctrl+Break, closing the console window,
 SIGINT, SIGTERM or SIGHUP deletes the staging files this run has not yet
 renamed and exits with status 130 (128 plus the signal number on POSIX); files already replaced keep their new
@@ -226,8 +230,27 @@ on this machine.
 Staging files of a running rling are skipped; all other files, including other
 .B .tmp
 files, are ordinary inputs.
+Compact staging files left by a hard kill are skipped and retained for manual
+recovery, since their original filenames cannot safely be inferred.
 The summary reports how many leftovers were removed, left in place, or could not
 be removed.
+.PP
+Individual file/directory access, reading, staging and replacement errors do
+not stop many-to-many processing. They are reported immediately and saved to
+.IR rling-errors- pid .log
+in the working directory when possible. The final summary reports errors;
+exit status 3 means the run completed with errors (status 2 means compressed
+files were skipped, without other errors).
+Failed reads cannot supply keeper lines for deduplication.
+If a direct in-place write fails after starting, the complete intended result
+is saved to
+.IR rling-recovery- pid \- n .txt
+in
+.B \-T
+or the working directory; the original may be partial and needs manual recovery.
+Shared-index corruption, exhausted resources or inability to save recovery
+data still stop processing for safety. Inputs must not be changed by another
+program during the run.
 .PP
 Adding
 .B \-f

@@ -63,6 +63,10 @@ struct MDPart {
     uint64_t bytes;
 };
 
+struct MDExcluded {
+    uint64_t start, end;
+};
+
 struct MDState {
     struct MDPart *parts;
     size_t nparts, next_part;
@@ -72,6 +76,8 @@ struct MDState {
     lock *mutex;
     int warned;
     struct ManyProgress progress;   /* pass 2; guarded by mutex */
+    struct MDExcluded *excluded;
+    size_t nexcluded;
 };
 
 #define MD_PROGRESS_CHUNK (64*1024*1024)
@@ -345,32 +351,45 @@ struct MDReader {
     char *buf;
     size_t len, pos, cap;
     int eof;
+    const char *why;
 };
 
 /* Returns 0 for compressed input when allow_skip is set, after marking it skipped. */
 static int md_reader_open(struct MDReader *r, struct ManyFile *file, int allow_skip) {
+    memset(r,0,sizeof(*r));
     if (!many_unchanged(file)) {
         errno = 0;
-        md_fail("input changed during processing",file->path);
+        r->why = "input changed during processing";
+        return -1;
     }
     r->in = crd_open(file->path);
-    if (!r->in)
-        md_fail("cannot read input",file->path);
+    if (!r->in) {
+        r->why = "cannot read input";
+        return -1;
+    }
+    r->in->recover_io = 1;
 #ifdef _WIN32
     {
         BY_HANDLE_FILE_INFORMATION info;
         HANDLE handle = (HANDLE)_get_osfhandle(r->in->fd);
         if (!GetFileInformationByHandle(handle,&info) || info.nNumberOfLinks > 1) {
             errno = 0;
-            md_fail("many-to-many mode does not rewrite hard-linked files",file->path);
+            r->why = "cannot identify input or input is hard-linked";
+            return -1;
         }
         if ((((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow) != (uint64_t)file->original.st_size) {
             errno = 0;
-            md_fail("input changed during processing",file->path);
+            r->why = "input changed during processing";
+            return -1;
         }
     }
 #endif
     crd_detect(r->in);
+    if (r->in->error) {
+        errno = r->in->error;
+        r->why = "cannot read input";
+        return -1;
+    }
     if (r->in->type != CRD_PLAIN) {
         if (allow_skip) {
             crd_close(r->in);
@@ -378,7 +397,8 @@ static int md_reader_open(struct MDReader *r, struct ManyFile *file, int allow_s
             return 0;
         }
         errno = 0;
-        md_fail("many-to-many in-place mode requires uncompressed text",file->path);
+        r->why = "input changed to compressed data";
+        return -1;
     }
     r->cap = MD_READ_CHUNK;
     r->buf = md_alloc(r->cap);
@@ -390,6 +410,7 @@ static int md_reader_open(struct MDReader *r, struct ManyFile *file, int allow_s
 static void md_reader_close(struct MDReader *r) {
     crd_close(r->in);
     free(r->buf);
+    memset(r,0,sizeof(*r));
 }
 
 static int md_next_line(struct MDReader *r, char **line, size_t *len, int *newline) {
@@ -425,7 +446,8 @@ static int md_next_line(struct MDReader *r, char **line, size_t *len, int *newli
             char *bigger;
             if (r->cap > (size_t)0xFFFFFFFF) {
                 errno = 0;
-                md_fail("a line is longer than 4GB",NULL);
+                r->why = "a line is longer than 4GB";
+                return -1;
             }
             bigger = realloc(r->buf,r->cap*2);
             if (!bigger)
@@ -437,6 +459,10 @@ static int md_next_line(struct MDReader *r, char **line, size_t *len, int *newli
         if (room > (1u << 30))
             room = 1u << 30;
         got = crd_read(r->in,r->buf+r->len,room);
+        if (got < 0) {
+            r->why = "cannot read input";
+            return -1;
+        }
         if (got <= 0)
             r->eof = 1;
         else
@@ -445,6 +471,22 @@ static int md_next_line(struct MDReader *r, char **line, size_t *len, int *newli
 }
 
 /* ---- pass 2: deduplicate one partition ---------------------------------- */
+
+/* Failed reads may already have emitted records. Never let those records
+   become the keeper of a line removed from another file. */
+static int md_excluded(struct MDState *st, uint64_t seq) {
+    size_t lo = 0, hi = st->nexcluded;
+    while (lo < hi) {
+        size_t mid = lo + (hi-lo)/2;
+        if (seq < st->excluded[mid].start)
+            hi = mid;
+        else if (seq >= st->excluded[mid].end)
+            lo = mid+1;
+        else
+            return 1;
+    }
+    return 0;
+}
 
 static int md_u64_compare(const void *a, const void *b) {
     uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
@@ -555,6 +597,8 @@ static int md_dedupe(struct MDWorker *w, FILE *part, int level) {
             if (!more)
                 break;
         }
+        if (st->nexcluded && md_excluded(st,seq))
+            continue;
         h = XXH3_64bits(data,len);
         tag = h >> MD_OFFSET_BITS;
         for (slot = h & mask; (entry = slots[slot]); slot = (slot+1) & mask) {
@@ -790,12 +834,14 @@ static FILE *md_stage_open(struct ManyFile *file, int *fdout) {
     int fd;
     FILE *output;
     if ((fd = many_create_staging(file,1)) < 0)
-        md_fail("cannot create staged output beside",file->path);
+        return NULL;
     output = fdopen(fd,"wb");
     if (!output) {
+        int saved = errno;
         close(fd);
         unlink(file->temporary);
-        md_fail("cannot create staged output beside",file->path);
+        errno = saved;
+        return NULL;
     }
 #ifdef _WIN32
     setvbuf(output,NULL,_IONBF,0);
@@ -804,49 +850,55 @@ static FILE *md_stage_open(struct ManyFile *file, int *fdout) {
     return output;
 }
 
-static void md_stage_abort(struct ManyFile *file, FILE *output, const char *why) {
-    int saved = errno;
-    fclose(output);
-    unlink(file->temporary);
-    errno = saved;
-    md_fail(why,file->path);
-}
-
 /* Rewrites one file without its dropped lines (drops: this file's sequence
    numbers to drop, ascending).  Run by the -j rewrite threads; returns 1 if
    the file was rewritten. */
 static int md_rewrite(struct ManyFile *file, const uint64_t *drops, size_t ndrops) {
     struct MDReader reader;
     struct MDOut out;
-    FILE *output;
+    FILE *output = NULL;
     char *line;
     size_t len, d = 0;
-    int newline, fd;
+    int newline, fd, more, saved;
+    const char *why = "cannot read input";
     uint64_t seq = file->start, kept = 0;
 
     file->lines_in = file->end - file->start;
     file->lines_kept = file->lines_in;
     file->bytes_out = (uint64_t)file->original.st_size;
+    if (file->failed || file->skipped)
+        return 0;
+    memset(&reader,0,sizeof(reader));
+    memset(&out,0,sizeof(out));
     if (!file->rewrite && !ndrops) {
         if (!many_unchanged(file)) {
             errno = 0;
-            md_fail("input changed during processing",file->path);
+            why = "input changed during processing";
+            goto failed;
         }
         if (MDVerbose)
             fprintf(stderr,"Unchanged \"%s\"\n",file->path);
         return 0;
     }
-    md_reader_open(&reader,file,0);
+    if (md_reader_open(&reader,file,0) < 0) {
+        why = reader.why;
+        goto failed;
+    }
     output = md_stage_open(file,&fd);
+    if (!output) {
+        why = "cannot create staged output";
+        goto failed;
+    }
     file->bytes_out = 0;
     out.f = output;
     out.cap = MD_READ_CHUNK;
     out.len = 0;
     out.buf = md_alloc(out.cap);
-    while (md_next_line(&reader,&line,&len,&newline)) {
+    while ((more = md_next_line(&reader,&line,&len,&newline)) > 0) {
         if (seq >= file->end) {
             errno = 0;
-            md_stage_abort(file,output,"input changed during processing");
+            why = "input changed during processing";
+            goto failed;
         }
         if (d < ndrops && drops[d] == seq) {
             d++;
@@ -855,12 +907,12 @@ static int md_rewrite(struct ManyFile *file, const uint64_t *drops, size_t ndrop
                 len--;
             if (len + 1 > out.cap - out.len) {
                 if (out.len && fwrite(out.buf,1,out.len,output) != out.len)
-                    md_stage_abort(file,output,"cannot write staged output for");
+                    goto write_failed;
                 out.len = 0;
             }
             if (len + 1 > out.cap) {
                 if (fwrite(line,1,len,output) != len || fputc('\n',output) == EOF)
-                    md_stage_abort(file,output,"cannot write staged output for");
+                    goto write_failed;
             } else {
                 memcpy(out.buf+out.len,line,len);
                 out.len += len;
@@ -871,39 +923,59 @@ static int md_rewrite(struct ManyFile *file, const uint64_t *drops, size_t ndrop
         }
         seq++;
     }
+    if (more < 0) {
+        why = reader.why;
+        goto failed;
+    }
     md_reader_close(&reader);
     if (out.len && fwrite(out.buf,1,out.len,output) != out.len)
-        md_stage_abort(file,output,"cannot write staged output for");
-    free(out.buf);
+        goto write_failed;
     if (seq != file->end || d != ndrops) {
         errno = 0;
-        md_stage_abort(file,output,"input changed during processing");
+        why = "input changed during processing";
+        goto failed;
     }
 #ifndef _WIN32
     if (fchmod(fd,file->original.st_mode & 0777))
-        md_stage_abort(file,output,"cannot set permissions on staged output for");
+        goto write_failed;
 #endif
     if (fflush(output) || many_restore_times_fd(file,fd,file->temporary))
-        md_stage_abort(file,output,"cannot copy file times to staged output for");
+        goto write_failed;
     if (fclose(output)) {
-        unlink(file->temporary);
-        md_fail("cannot write staged output for",file->path);
+        output = NULL;
+        goto write_failed;
     }
+    output = NULL;
     if (!many_unchanged(file)) {
-        unlink(file->temporary);
         errno = 0;
-        md_fail("input changed during processing",file->path);
+        why = "input changed during processing";
+        goto failed;
     }
     if (many_commit_staging(file)) {
-        fprintf(stderr,"Cannot replace \"%s\"; its result is saved as \"%s\"\n",
-                file->path,file->temporary);
-        fatal_exit();
+        why = "cannot replace original (original left unchanged)";
+        goto failed;
     }
+    md_reader_close(&reader);
+    free(out.buf);
     file->lines_kept = kept;
     if (MDVerbose)
         fprintf(stderr,"Rewrote \"%s\": kept %"PRIu64" of %"PRIu64" lines\n",
             file->path,kept,file->end-file->start);
     return 1;
+write_failed:
+    why = "cannot finish staged output (original left unchanged)";
+failed:
+    saved = errno;
+    if (output)
+        fclose(output);
+    md_reader_close(&reader);
+    free(out.buf);
+    if (file->temporary)
+        unlink(file->temporary);
+    file->lines_kept = file->lines_in;
+    file->bytes_out = (uint64_t)file->original.st_size;
+    many_file_error(file,file->path,why,saved);
+    return 0;
 }
 
 /* Pass 3 runs the per-file work on -j threads: the main thread merges the
@@ -1075,7 +1147,8 @@ static void md_partition_worker(void *payload) {
         struct MDReader reader;
         char *line, *key;
         size_t len, keylen, done;
-        int newline;
+        int newline, opened, more = 0;
+        const char *why = NULL;
         uint64_t seq;
         possess(p->mutex);
         if (p->next >= p->set->count) {
@@ -1086,16 +1159,21 @@ static void md_partition_worker(void *payload) {
         if (MDVerbose)
             fprintf(stderr,"Partitioning \"%s\"\n",file->path);
         release(p->mutex);
-        if (!md_reader_open(&reader,file,1)) {
+        opened = md_reader_open(&reader,file,1);
+        if (opened <= 0) {
+            if (opened < 0)
+                many_file_error(file,file->path,reader.why,errno);
+            md_reader_close(&reader);
             possess(p->mutex);
-            many_skip(file);
+            if (!opened)
+                many_skip(file);
             ++p->done;
             many_progress_step(&p->progress,file);
             release(p->mutex);
             continue;
         }
         seq = file->start;
-        while (md_next_line(&reader,&line,&len,&newline)) {
+        while ((more = md_next_line(&reader,&line,&len,&newline)) > 0) {
             uint64_t h;
             int part;
             (void)newline;
@@ -1103,11 +1181,13 @@ static void md_partition_worker(void *payload) {
                 len--;
             if (len > 0xFFFFFFF0u) {
                 errno = 0;
-                md_fail("a line is longer than 4GB in",file->path);
+                why = "a line is longer than 4GB";
+                break;
             }
             if (seq - file->start >= (uint64_t)file->original.st_size) {
                 errno = 0;
-                md_fail("input changed during processing",file->path);
+                why = "input changed during processing";
+                break;
             }
             keylen = md_normalise(line,len,&key,&scratch,&scratchcap);
             h = XXH3_64bits(key,keylen);
@@ -1127,6 +1207,14 @@ static void md_partition_worker(void *payload) {
             }
             seq++;
         }
+        if (more < 0)
+            why = reader.why;
+        if (!why && !many_unchanged(file)) {
+            errno = 0;
+            why = "input changed during processing";
+        }
+        if (why)
+            many_file_error(file,file->path,why,errno);
         md_reader_close(&reader);
         file->end = seq;
         possess(p->mutex);
@@ -1259,9 +1347,23 @@ static void many_disk(struct ManyFiles *set, uint64_t budget, uint64_t estimated
         free_lock(pass1.locks[t]);
     free(pass1.locks);
     /* Skipped files produced no records; their sequence ranges stay unused. */
-    many_drop_skipped(set);
+    /* Keep failed ranges until pass 2 has filtered any partial records. */
     for (i=0; i<set->count; i++)
-        lines += set->files[i].end - set->files[i].start;
+        if (set->files[i].failed || set->files[i].skipped)
+            st.nexcluded++;
+    st.excluded = md_alloc(st.nexcluded*sizeof(*st.excluded));
+    {
+        size_t e = 0;
+        for (i=0; i<set->count; i++)
+            if (set->files[i].failed || set->files[i].skipped) {
+                st.excluded[e].start = set->files[i].start;
+                st.excluded[e++].end = set->files[i].start +
+                                      (uint64_t)set->files[i].original.st_size + 1;
+            }
+    }
+    for (i=0; i<set->count; i++)
+        if (!set->files[i].failed && !set->files[i].skipped)
+            lines += set->files[i].end - set->files[i].start;
     st.parts = md_alloc((size_t)nparts * sizeof(*st.parts));
     st.nparts = (size_t)nparts;
     for (t=0; t<nparts; t++) {
@@ -1313,11 +1415,13 @@ static void many_disk(struct ManyFiles *set, uint64_t budget, uint64_t estimated
     }
     free(workers);
     free(st.parts);
+    free(st.excluded);
     free(st.segments);
     free_lock(st.mutex);
     Write_global = kept;
     many_cleanup_end();
     many_free_temporaries(set);
+    many_drop_skipped(set);
     many_report(set);
     for (i=0; i<set->count; i++)
         free(set->files[i].path);

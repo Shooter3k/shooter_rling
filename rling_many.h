@@ -15,6 +15,7 @@ struct ManyFile {
     char *temporary;    /* staging file this run created; published only once it exists */
     int replaced;       /* temporary has been renamed over path */
     int failed_step;    /* overwrite failure: 1 write, 2 input changed, 3 open */
+    int failed;         /* reported per-file error; leave this input alone */
     struct stat original;
     uint64_t start, end;
     int append_newline;
@@ -42,6 +43,48 @@ static int ManyVerbose;
    replacing any original; by default each file is replaced as soon as its
    own result is written. */
 static int ManyWriteThrough, ManyStageAll;
+static size_t ManyFailedCount;
+static lock *ManyErrorLock;
+static FILE *ManyErrorLog;
+static char ManyErrorPath[80];
+
+/* File errors are recoverable; resource/index failures still use fatal_exit. */
+static void many_file_error(struct ManyFile *file, const char *path, const char *why, int error) {
+    possess(ManyErrorLock);
+    if (!file || !file->failed) {
+        if (file)
+            file->failed = 1;
+        ManyFailedCount++;
+        if (!ManyErrorLog && !ManyErrorPath[0]) {
+            int fd;
+            snprintf(ManyErrorPath,sizeof(ManyErrorPath),"rling-errors-%d.log",getpid());
+            fd = open(ManyErrorPath,O_WRONLY | O_CREAT | O_EXCL,0600);
+            if (fd >= 0) {
+                ManyErrorLog = fdopen(fd,"w");
+                if (!ManyErrorLog)
+                    close(fd);
+            }
+        }
+        fprintf(stderr,"\nSkipping \"%s\": %s%s%s; continuing\n",
+                path,why,error ? ": " : "",error ? strerror(error) : "");
+        if (ManyErrorLog) {
+            fprintf(ManyErrorLog,"%s\t%s%s%s\n",path,why,error ? ": " : "",
+                    error ? strerror(error) : "");
+            fflush(ManyErrorLog);
+        }
+    }
+    release(ManyErrorLock);
+}
+
+static void many_error_report(void) {
+    if (!ManyFailedCount)
+        return;
+    fprintf(stderr,"  File/directory errors:    %s (run continued; exit status 3)\n",commify(ManyFailedCount));
+    if (ManyErrorLog)
+        fprintf(stderr,"  Error log:                %s\n",ManyErrorPath);
+    else
+        fprintf(stderr,"  Error log unavailable; see the errors printed above.\n");
+}
 
 /* ---- staging-file cleanup ------------------------------------------------
  * Results are staged as "<file>.rling-<pid>-<n>.tmp".  An interrupt (Ctrl+C,
@@ -222,7 +265,10 @@ static void many_cleanup_end(void) {
    Returns a descriptor, or -1 with errno set. */
 static int many_create_staging(struct ManyFile *file, int write_through) {
     char *name = malloc(strlen(file->path)+80);
-    int fd = -1, attempt, saved;
+    const char *base = file->path, *p;
+    static uint64_t serial;
+    uint64_t ticket = __atomic_fetch_add(&serial,1,__ATOMIC_SEQ_CST);
+    int fd = -1, attempt, saved, compact;
     if (!name) {
         errno = ENOMEM;
         return -1;
@@ -232,8 +278,16 @@ static int many_create_staging(struct ManyFile *file, int write_through) {
         __atomic_sub_fetch(&ManyCreating,1,__ATOMIC_SEQ_CST);
         many_park();
     }
+    for (p=file->path; *p; p++)
+        if (*p == '/' || *p == '\\')
+            base = p+1;
+    compact = strlen(base) + 48 > 255;
     for (attempt=0; attempt<100; attempt++) {
-        sprintf(name,"%s.rling-%d-%d.tmp",file->path,getpid(),attempt);
+        if (compact)
+            sprintf(name,"%.*s.rling-stage-%d-%"PRIu64"-%d.tmp",
+                    (int)(base-file->path),file->path,getpid(),ticket,attempt);
+        else
+            sprintf(name,"%s.rling-%d-%d.tmp",file->path,getpid(),attempt);
 #ifdef _WIN32
         {
             HANDLE handle = CreateFileA(name,GENERIC_WRITE,FILE_SHARE_READ | FILE_SHARE_DELETE,NULL,CREATE_NEW,
@@ -305,6 +359,11 @@ static int many_commit_staging(struct ManyFile *file) {
     }
 #endif
     if (!ok) {
+#ifdef _WIN32
+        DWORD error = GetLastError();
+        errno = error == ERROR_DISK_FULL ? ENOSPC :
+                error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ENOENT : EACCES;
+#endif
         many_park_if_interrupted();
         return -1;
     }
@@ -392,6 +451,10 @@ static void many_skip(struct ManyFile *file) {
 static void many_drop_skipped(struct ManyFiles *set) {
     size_t i, kept = 0;
     for (i=0; i<set->count; i++) {
+        if (set->files[i].failed) {
+            free(set->files[i].path);
+            continue;
+        }
         if (!set->files[i].skipped) {
             set->files[kept++] = set->files[i];
             continue;
@@ -635,32 +698,32 @@ static void many_pool_worker(void *payload) {
         int failed, saved;
         many_park_if_interrupted();
         possess(pool->mutex);
-        if (pool->failed != SIZE_MAX || pool->next >= pool->set->count) {
+        if (pool->next >= pool->set->count) {
             release(pool->mutex);
             break;
         }
         i = pool->next++;
         release(pool->mutex);
         errno = 0;
-        failed = pool->fn(&pool->set->files[i],scratch);
+        failed = pool->set->files[i].failed ? 0 : pool->fn(&pool->set->files[i],scratch);
         saved = errno;
         if (failed)
             many_park_if_interrupted();
         possess(pool->mutex);
-        if (!failed)
-            many_progress_step(&pool->progress,&pool->set->files[i]);
-        else if (pool->failed == SIZE_MAX) {
+        if (failed && pool->failed == SIZE_MAX) {
             pool->failed = i;
             pool->failed_errno = saved;
         }
+        if (failed)
+            many_file_error(&pool->set->files[i],pool->set->files[i].path,pool->progress.label,saved);
+        many_progress_step(&pool->progress,&pool->set->files[i]);
         release(pool->mutex);
     }
     free(scratch);
 }
 
-/* Runs fn on every file with up to `jobs` threads behind one progress bar.
-   After a failure no further files are started; returns the failing index
-   (errno restored), or SIZE_MAX when all succeeded. */
+/* Runs every file, reporting failures without stopping the remaining jobs.
+   Returns the first failing index (errno restored), or SIZE_MAX. */
 static size_t many_pool(struct ManyFiles *set, int jobs, const char *label, ManyFileFn fn, size_t scratch) {
     struct ManyPool pool;
     thread **workers;
@@ -919,7 +982,10 @@ static int many_restore_times(const struct ManyFile *file, const char *staged) {
 static int many_restore_times_fd(const struct ManyFile *file, int fd, const char *path) {
 #ifdef _WIN32
     (void)path;
-    return SetFileTime((HANDLE)_get_osfhandle(fd),&file->created,&file->accessed,&file->modified) ? 0 : -1;
+    if (SetFileTime((HANDLE)_get_osfhandle(fd),&file->created,&file->accessed,&file->modified))
+        return 0;
+    errno = EIO;
+    return -1;
 #elif defined(__linux__)
     struct timespec times[2];
     (void)path;
@@ -1003,6 +1069,36 @@ static int many_is_staging(const char *path, unsigned long *pid) {
    its run is over, otherwise leaves it.  Returns nonzero if path was one. */
 static int many_handle_staging(const char *path) {
     unsigned long pid;
+    const char *base = path, *p;
+    char *end;
+    /* Compact names have no recoverable original name. Never treat them as
+       inputs or delete them automatically after a crash. */
+    for (p=path; *p; p++)
+        if (*p == '/' || *p == '\\')
+            base = p+1;
+    if (ManyErrorPath[0] && !strcmp(base,ManyErrorPath))
+        return 1;
+    if (!strncmp(base,".rling-stage-",13)) {
+        p = base+13;
+        pid = strtoul(p,&end,10);
+        if (end > p && *end == '-') {
+            p = end+1;
+            strtoull(p,&end,10);
+            if (end > p && *end == '-') {
+                p = end+1;
+                strtoul(p,&end,10);
+                if (end > p && !strcmp(end,".tmp")) {
+                    if (many_pid_is_rling(pid))
+                        __atomic_add_fetch(&ManyStaleInUse,1,__ATOMIC_SEQ_CST);
+                    else {
+                        __atomic_add_fetch(&ManyStaleFailed,1,__ATOMIC_SEQ_CST);
+                        fprintf(stderr,"\nLeaving compact staging file for manual recovery: \"%s\"\n",path);
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
     if (!many_is_staging(path,&pid))
         return 0;
     if (many_pid_is_rling(pid)) {
@@ -1085,8 +1181,8 @@ static void many_add(struct ManyFiles *set, const char *path) {
     char *absolute;
 
     if (many_stat(path,&sb)) {
-        fprintf(stderr,"Cannot access many-to-many input \"%s\": %s\n",path,strerror(errno));
-        fatal_exit();
+        many_file_error(NULL,path,"cannot access input",errno);
+        return;
     }
 #ifndef _WIN32
     if (S_ISDIR(sb.st_mode)) {
@@ -1099,16 +1195,16 @@ static void many_add(struct ManyFiles *set, const char *path) {
     if (S_ISREG(sb.st_mode) && !many_extension_wanted(path))
         return;
     if (!S_ISREG(sb.st_mode)) {
-        fprintf(stderr,"Many-to-many mode requires regular files: \"%s\"\n",path);
-        fatal_exit();
+        many_file_error(NULL,path,"not a regular file",0);
+        return;
     }
 #ifdef _WIN32
     {
         DWORD attributes = GetFileAttributesA(path);
         if (attributes == INVALID_FILE_ATTRIBUTES ||
             (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY))) {
-            fprintf(stderr,"Many-to-many mode requires writable, non-linked files: \"%s\"\n",path);
-            fatal_exit();
+            many_file_error(NULL,path,"requires a writable, non-linked file",0);
+            return;
         }
     }
     absolute = many_full_path(path);
@@ -1116,15 +1212,15 @@ static void many_add(struct ManyFiles *set, const char *path) {
     {
         struct stat linkstat;
         if (lstat(path,&linkstat) || S_ISLNK(linkstat.st_mode) || sb.st_nlink > 1) {
-            fprintf(stderr,"Many-to-many mode does not rewrite linked files: \"%s\"\n",path);
-            fatal_exit();
+            many_file_error(NULL,path,"does not rewrite linked files",0);
+            return;
         }
     }
     absolute = realpath(path,NULL);
 #endif
     if (!absolute) {
-        fprintf(stderr,"Cannot resolve full path of many-to-many input \"%s\": %s\n",path,strerror(errno));
-        fatal_exit();
+        many_file_error(NULL,path,"cannot resolve full path",errno);
+        return;
     }
     entry = many_new_entry(set);
 #ifndef _WIN32
@@ -1267,8 +1363,9 @@ static void many_take_found(struct ManyFiles *set, const char *dir, const WIN32_
         return;
     }
     if (fd->dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY)) {
-        fprintf(stderr,"\nMany-to-many mode requires writable, non-linked files: \"%s\"\n",child);
-        fatal_exit();
+        many_file_error(NULL,child,"requires a writable, non-linked file",0);
+        free(child);
+        return;
     }
     entry = many_new_entry(set);
     entry->path = child;
@@ -1287,8 +1384,8 @@ static void many_list_dir(struct ManyFiles *set, const char *dir, char ***subdir
         error = GetLastError();
         if (error == ERROR_FILE_NOT_FOUND)
             return;
-        fprintf(stderr,"\nCannot list many-to-many directory \"%s\" (Windows error %lu)\n",dir,(unsigned long)error);
-        fatal_exit();
+        many_file_error(NULL,dir,"cannot list directory",EACCES);
+        return;
     }
     do {
         many_take_found(set,dir,&fd,subdirs,nsub,capsub);
@@ -1296,8 +1393,7 @@ static void many_list_dir(struct ManyFiles *set, const char *dir, char ***subdir
     error = GetLastError();
     FindClose(find);
     if (error != ERROR_NO_MORE_FILES) {
-        fprintf(stderr,"\nCannot list many-to-many directory \"%s\" (Windows error %lu)\n",dir,(unsigned long)error);
-        fatal_exit();
+        many_file_error(NULL,dir,"cannot finish listing directory",EIO);
     }
 }
 
@@ -1360,8 +1456,8 @@ static void many_expand(struct ManyFiles *set, struct ManyWalk *walk, const char
         struct stat sb;
         DWORD attributes;
         if (many_stat(pattern,&sb)) {
-            fprintf(stderr,"Cannot access many-to-many input \"%s\": %s\n",pattern,strerror(errno));
-            fatal_exit();
+            many_file_error(NULL,pattern,"cannot access input",errno);
+            return;
         }
         if (!S_ISDIR(sb.st_mode)) {
             many_add(set,pattern);
@@ -1374,8 +1470,8 @@ static void many_expand(struct ManyFiles *set, struct ManyWalk *walk, const char
         }
         absolute = many_full_path(pattern);
         if (!absolute) {
-            fprintf(stderr,"Cannot resolve full path of many-to-many input \"%s\"\n",pattern);
-            fatal_exit();
+            many_file_error(NULL,pattern,"cannot resolve full path",errno);
+            return;
         }
         many_dir_push(&walk->dirs,&walk->ndirs,&walk->capdirs,absolute);
         return;
@@ -1387,8 +1483,8 @@ static void many_expand(struct ManyFiles *set, struct ManyWalk *walk, const char
     dlen = slash ? (size_t)(slash - pattern) + 1 : 0;
     find = many_find_first(pattern,&fd);
     if (find == INVALID_HANDLE_VALUE) {
-        fprintf(stderr,"No files match many-to-many pattern \"%s\"\n",pattern);
-        fatal_exit();
+        many_file_error(NULL,pattern,"cannot expand pattern",ENOENT);
+        return;
     }
     dir = malloc(dlen + 2);
     if (!dir) {
@@ -1399,8 +1495,10 @@ static void many_expand(struct ManyFiles *set, struct ManyWalk *walk, const char
     strcpy(dir+dlen,dlen ? "" : ".");
     absolute = many_full_path(dir);
     if (!absolute) {
-        fprintf(stderr,"Cannot resolve full path of many-to-many pattern \"%s\"\n",pattern);
-        fatal_exit();
+        many_file_error(NULL,pattern,"cannot resolve full path of pattern",errno);
+        FindClose(find);
+        free(dir);
+        return;
     }
     do {
         many_take_found(set,absolute,&fd,&walk->dirs,&walk->ndirs,&walk->capdirs);
@@ -1408,8 +1506,7 @@ static void many_expand(struct ManyFiles *set, struct ManyWalk *walk, const char
     error = GetLastError();
     FindClose(find);
     if (error != ERROR_NO_MORE_FILES) {
-        fprintf(stderr,"Cannot list many-to-many pattern \"%s\" (Windows error %lu)\n",pattern,(unsigned long)error);
-        fatal_exit();
+        many_file_error(NULL,pattern,"cannot finish listing pattern",EIO);
     }
     free(absolute);
     free(dir);
@@ -1458,8 +1555,8 @@ static void many_add_dir(struct ManyFiles *set, const char *path) {
     }
     dir = opendir(path);
     if (!dir) {
-        fprintf(stderr,"Cannot list many-to-many directory \"%s\": %s\n",path,strerror(errno));
-        fatal_exit();
+        many_file_error(NULL,path,"cannot list directory",errno);
+        return;
     }
     while ((entry = readdir(dir))) {
         char *child;
@@ -1496,14 +1593,13 @@ static int many_inspect_file(struct ManyFile *file, char *scratch) {
             DWORD error = GetLastError();
             if (handle != INVALID_HANDLE_VALUE)
                 CloseHandle(handle);
-            fprintf(stderr,"\nCannot identify many-to-many input \"%s\" (Windows error %lu)\n",
-                    file->path,(unsigned long)error);
-            fatal_exit();
+            errno = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ENOENT : EACCES;
+            return -1;
         }
         if (info.nNumberOfLinks > 1) {
             CloseHandle(handle);
-            fprintf(stderr,"\nMany-to-many mode does not rewrite hard-linked files: \"%s\"\n",file->path);
-            fatal_exit();
+            errno = EMLINK;
+            return -1;
         }
         /* The open file is authoritative; directory listings can hold a stale size. */
         many_fill_stat(&file->original,info.dwFileAttributes,info.nFileSizeHigh,info.nFileSizeLow,
@@ -1547,8 +1643,8 @@ static int many_inspect_file(struct ManyFile *file, char *scratch) {
         return 0;
     }
     if (last == EOF) {
-        fprintf(stderr,"\nCannot inspect \"%s\"; no files rewritten\n",file->path);
-        fatal_exit();
+        errno = EIO;
+        return -1;
     }
     file->append_newline = last != '\n';
     return 0;
@@ -1559,6 +1655,9 @@ static void many_report(struct ManyFiles *set);
 static void many_collect(struct ManyFiles *set, int argc, char **argv, int jobs) {
     int x;
     size_t source, target;
+    ManyErrorLock = new_lock(0);
+    if (!ManyErrorLock)
+        fatal_exit();
 #ifdef _WIN32
     struct ManyWalk walk;
     memset(&walk,0,sizeof(walk));
@@ -1575,9 +1674,9 @@ static void many_collect(struct ManyFiles *set, int argc, char **argv, int jobs)
         size_t i;
         int result = glob(argv[x],0,NULL,&matches);
         if (result) {
-            fprintf(stderr,"Cannot expand many-to-many pattern \"%s\" (glob error %d)\n",argv[x],result);
+            many_file_error(NULL,argv[x],"cannot expand pattern",result == GLOB_NOMATCH ? ENOENT : EIO);
             globfree(&matches);
-            fatal_exit();
+            continue;
         }
         for (i=0; i<matches.gl_pathc; i++)
             many_add(set,matches.gl_pathv[i]);
@@ -1587,7 +1686,8 @@ static void many_collect(struct ManyFiles *set, int argc, char **argv, int jobs)
     if (!set->count) {
         fprintf(stderr,ManyExtCount ? "No regular files with the requested extensions (-e) matched the many-to-many inputs\n"
                                     : "No regular files matched the many-to-many inputs\n");
-        fatal_exit();
+        many_error_report();
+        exit(ManyFailedCount ? 3 : 1);
     }
     ManySortJobs = jobs < 1 ? 1 : jobs;
     many_sort_files(set,many_ptr_path_compare,"path");
@@ -1600,6 +1700,7 @@ static void many_collect(struct ManyFiles *set, int argc, char **argv, int jobs)
     }
     set->count = target;
     many_pool(set,jobs,"Checking  ",many_inspect_file,0);
+    many_drop_skipped(set);
     /* The same file reached through junctions, subst drives or short names
      * must be processed once, or its later copy would drop every line. */
     if (set->count > 1) {
@@ -1637,7 +1738,7 @@ static void many_collect(struct ManyFiles *set, int argc, char **argv, int jobs)
     if (!set->count) {
         fprintf(stderr,"No uncompressed files left to process; nothing rewritten\n");
         many_report(set);
-        exit(2);
+        exit(ManyFailedCount ? 3 : 2);
     }
     many_sort_files(set,many_ptr_age_compare,"age");
 }
@@ -1662,48 +1763,63 @@ static void many_read_file(struct ManyFile *file) {
     uint64_t used = file->start;
     char extra;
     CRD *input;
+    const char *why = "cannot read input";
     input = crd_open(file->path);
-    if (!input) {
-        fprintf(stderr,"Cannot read \"%s\": %s\n",file->path,strerror(errno));
-        fatal_exit();
-    }
+    if (!input)
+        goto failed;
+    input->recover_io = 1;
 #ifdef _WIN32
     {
         BY_HANDLE_FILE_INFORMATION info;
         HANDLE handle = (HANDLE)_get_osfhandle(input->fd);
         if (!GetFileInformationByHandle(handle,&info) || info.nNumberOfLinks > 1) {
-            fprintf(stderr,"Many-to-many mode does not rewrite hard-linked files: \"%s\"\n",file->path);
-            fatal_exit();
+            errno = EMLINK;
+            goto failed;
         }
         if ((((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow) != (uint64_t)file->original.st_size) {
-            fprintf(stderr,"Input changed while reading \"%s\"; no files rewritten\n",file->path);
-            fatal_exit();
+            why = "input changed while reading";
+            errno = 0;
+            goto failed;
         }
     }
 #endif
     crd_detect(input);
+    if (input->error) {
+        errno = input->error;
+        goto failed;
+    }
     if (input->type != CRD_PLAIN) {
-        fprintf(stderr,"Many-to-many in-place mode requires uncompressed text: \"%s\"\n",file->path);
-        fatal_exit();
+        crd_close(input);
+        many_skip(file);
+        return;
     }
     while (remaining) {
         size_t chunk = remaining > REMOVE_READ_CHUNK ? REMOVE_READ_CHUNK : (size_t)remaining;
         int got = crd_read(input,Fileinmem+used,chunk);
         if (got <= 0) {
-            fprintf(stderr,"Input changed while reading \"%s\"; no files rewritten\n",file->path);
-            fatal_exit();
+            why = input->error ? "cannot read input" : "input changed while reading";
+            errno = input->error;
+            goto failed;
         }
         used += (uint64_t)got;
         remaining -= (uint64_t)got;
     }
     if (crd_read(input,&extra,1) ||
         (used > file->start && (Fileinmem[used-1] != '\n') != file->append_newline)) {
-        fprintf(stderr,"Input changed while reading \"%s\"; no files rewritten\n",file->path);
-        fatal_exit();
+        why = "input changed while reading";
+        errno = input->error;
+        goto failed;
     }
     crd_close(input);
     if (file->append_newline)
         Fileinmem[used] = '\n';
+    return;
+failed:
+    {
+        int saved = errno;
+        crd_close(input);
+        many_file_error(file,file->path,why,saved);
+    }
 }
 
 /* Each reader takes the next file as soon as it finishes one, so a large file
@@ -1784,6 +1900,22 @@ static uint64_t many_read(struct ManyFiles *set, int concurrency) {
     free(readers);
     free(queue.order);
     free_lock(queue.mutex);
+    used = 0;
+    for (i=0; i<set->count; i++) {
+        struct ManyFile *file = &set->files[i];
+        uint64_t size = file->end-file->start;
+        if (file->failed || file->skipped)
+            continue;
+        if (used != file->start)
+            memmove(Fileinmem+used,Fileinmem+file->start,(size_t)size);
+        file->start = used;
+        file->end = used += size;
+    }
+    many_drop_skipped(set);
+    if (!set->count) {
+        many_report(set);
+        exit(ManyFailedCount ? 3 : 2);
+    }
     Fileinmem[used] = '\n';
     Fileend = Fileinmem+used;
     Filesize = used;
@@ -1810,7 +1942,7 @@ static uint64_t many_estimate_lines(struct ManyFiles *set) {
     for (i=0; i<set->count; i++) {
         uint64_t size = (uint64_t)set->files[i].original.st_size, sampled = 0, lines = 0, estimate;
         uint64_t offsets[3];
-        int part, parts = 3;
+        int part, parts = 3, sample_failed = 0;
         FILE *f;
         progress.bytes_done += size;
         if (!size)
@@ -1824,8 +1956,8 @@ static uint64_t many_estimate_lines(struct ManyFiles *set) {
         }
         f = fopen(set->files[i].path,"rb");
         if (!f) {
-            fprintf(stderr,"Cannot read \"%s\": %s\n",set->files[i].path,strerror(errno));
-            fatal_exit();
+            many_file_error(&set->files[i],set->files[i].path,"cannot sample input",errno);
+            continue;
         }
         if (size <= 3 * (uint64_t)MANY_SAMPLE) {
             offsets[0] = 0;
@@ -1842,13 +1974,22 @@ static uint64_t many_estimate_lines(struct ManyFiles *set) {
 #else
             if (fseeko(f,(off_t)offsets[part],SEEK_SET))
 #endif
+            {
+                sample_failed = 1;
                 break;
+            }
             do {
                 got = fread(buf,1,MANY_SAMPLE,f);
                 for (k=0; k<got; k++)
                     lines += buf[k] == '\n';
                 sampled += got;
             } while (parts == 1 && got == MANY_SAMPLE);
+        }
+        if (sample_failed || ferror(f)) {
+            int saved = errno ? errno : EIO;
+            fclose(f);
+            many_file_error(&set->files[i],set->files[i].path,"cannot sample input",saved);
+            continue;
         }
         fclose(f);
         if (sampled >= size)
@@ -1874,6 +2015,11 @@ static uint64_t many_estimate_lines(struct ManyFiles *set) {
     progress.done = set->count;
     many_progress_end(&progress);
     free(buf);
+    many_drop_skipped(set);
+    if (!set->count) {
+        many_report(set);
+        exit(ManyFailedCount ? 3 : 2);
+    }
     return total;
 }
 
@@ -1895,10 +2041,13 @@ static double many_percent(uint64_t part, uint64_t whole) {
 static void many_report(struct ManyFiles *set) {
     uint64_t lines_in = 0, lines_kept = 0, bytes_in = 0, bytes_out = 0, changed = 0, emptied = 0, touched = 0;
     struct ManyFile **order;
-    size_t i, shown;
+    size_t i, shown, processed = 0;
 
     for (i=0; i<set->count; i++) {
         struct ManyFile *file = &set->files[i];
+        if (file->failed)
+            continue;
+        processed++;
         lines_in += file->lines_in;
         lines_kept += file->lines_kept;
         bytes_in += (uint64_t)file->original.st_size;
@@ -1911,7 +2060,7 @@ static void many_report(struct ManyFiles *set) {
             emptied++;
     }
     fprintf(stderr,"\nMany-to-many summary\n");
-    fprintf(stderr,"  Files processed:          %s\n",commify(set->count));
+    fprintf(stderr,"  Files processed:          %s\n",commify(processed));
     fprintf(stderr,"  Files with lines removed: %s\n",commify(touched));
     fprintf(stderr,"  Files changed:            %s\n",commify(changed));
     fprintf(stderr,"  Files now empty:          %s\n",commify(emptied));
@@ -1927,6 +2076,7 @@ static void many_report(struct ManyFiles *set) {
     }
     fprintf(stderr,"\n");
     many_stale_report();
+    many_error_report();
 
     if (!touched) {
         many_skip_report();
@@ -2091,11 +2241,6 @@ static int many_overwrite_file(struct ManyFile *file, char *buf) {
 #endif
     if (!many_needs_rewrite(file))
         return 0;
-    __atomic_add_fetch(&ManyOverwriting,1,__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&ManyInterrupted,__ATOMIC_SEQ_CST)) {
-        __atomic_sub_fetch(&ManyOverwriting,1,__ATOMIC_SEQ_CST);
-        many_park();
-    }
 #ifdef _WIN32
     handle = CreateFileA(file->path,GENERIC_WRITE,FILE_SHARE_READ,NULL,OPEN_EXISTING,
                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,NULL);
@@ -2170,7 +2315,6 @@ static int many_overwrite_file(struct ManyFile *file, char *buf) {
         goto failed_open;
 #endif
     file->replaced = 1;
-    __atomic_sub_fetch(&ManyOverwriting,1,__ATOMIC_SEQ_CST);
     if (ManyVerbose)
         fprintf(stderr,"Wrote %"PRIu64" unique lines to \"%s\"\n",file->lines_kept,file->path);
     return 0;
@@ -2182,33 +2326,81 @@ failed:
     errno = saved;
     file->failed_step = 1;
 failed_open:
-    __atomic_sub_fetch(&ManyOverwriting,1,__ATOMIC_SEQ_CST);
     if (!file->failed_step)
         file->failed_step = 3;
     return -1;
 }
 
-/* Reports a failure while overwriting.  Files are written one at a time, so
-   all other files are either complete or untouched. */
-static void many_overwrite_failed(struct ManyFiles *set, size_t failed) {
-    struct ManyFile *bad = &set->files[failed];
-    size_t i, done = 0;
-    int saved = errno;
-    for (i=0; i<set->count; i++)
-        done += set->files[i].replaced;
-    if (bad->failed_step == 2)
-        fprintf(stderr,"Input changed by another program after it was read; not rewritten: \"%s\"\n",bad->path);
-    else if (bad->failed_step == 3)
-        fprintf(stderr,"Cannot open \"%s\" for writing: %s; it is unchanged\n",bad->path,strerror(saved));
-    else
-        fprintf(stderr,"Error writing \"%s\": %s; it may still contain duplicate lines and one "
-                       "partial line where writing stopped.\n",bad->path,strerror(saved));
-    fprintf(stderr,"%zu files were rewritten; the others are unchanged. "
-                   "Run the same command again to finish.\n",done);
+/* Direct overwrite has already changed the file when a write fails. Preserve
+   its complete kept result elsewhere before allowing the batch to continue. */
+static int many_overwrite_recover(struct ManyFile *file, char *buf) {
+    static uint64_t serial;
+    char recovery[MDXMAXPATHLEN*2+96], why[MDXMAXPATHLEN*2+192];
+    int saved, fd, location;
+    FILE *output;
+    __atomic_add_fetch(&ManyOverwriting,1,__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&ManyInterrupted,__ATOMIC_SEQ_CST)) {
+        __atomic_sub_fetch(&ManyOverwriting,1,__ATOMIC_SEQ_CST);
+        many_park();
+    }
+    if (!many_overwrite_file(file,buf)) {
+        __atomic_sub_fetch(&ManyOverwriting,1,__ATOMIC_SEQ_CST);
+        return 0;
+    }
+    saved = errno;
+    if (file->failed_step != 1) {
+        __atomic_sub_fetch(&ManyOverwriting,1,__ATOMIC_SEQ_CST);
+        return -1;
+    }
+    for (location=0; location<2; location++) {
+        uint64_t ticket = __atomic_fetch_add(&serial,1,__ATOMIC_SEQ_CST);
+        snprintf(recovery,sizeof(recovery),"%s/rling-recovery-%d-%"PRIu64".txt",
+                location ? "." : TempPath,getpid(),ticket);
+        fd = open(recovery,O_WRONLY | O_CREAT | O_EXCL
+#ifdef O_BINARY
+                  | O_BINARY
+#endif
+                  ,0600);
+        if (fd < 0)
+            continue;
+        output = fdopen(fd,"wb");
+        if (!output) {
+            close(fd);
+            unlink(recovery);
+            continue;
+        }
+        {
+            int failed = many_write_kept(file,output,buf);
+            if (fflush(output))
+                failed = 1;
+#ifdef _WIN32
+            if (!FlushFileBuffers((HANDLE)_get_osfhandle(fd)))
+                failed = 1;
+#else
+            if (fsync(fd))
+                failed = 1;
+#endif
+            if (fclose(output))
+                failed = 1;
+            if (failed) {
+                unlink(recovery);
+                continue;
+            }
+        }
+        snprintf(why,sizeof(why),"in-place write failed; original may be partial; complete result saved to \"%s\"",
+                recovery);
+        many_file_error(file,file->path,why,saved);
+        __atomic_sub_fetch(&ManyOverwriting,1,__ATOMIC_SEQ_CST);
+        return -1;
+    }
+    fprintf(stderr,"\nCannot preserve the complete result of failed in-place write \"%s\"; stopping for data safety.\n",
+            file->path);
+    __atomic_sub_fetch(&ManyOverwriting,1,__ATOMIC_SEQ_CST);
     fatal_exit();
+    return -1;
 }
 static void many_write(struct ManyFiles *set, uint64_t lines, int jobs) {
-    size_t i, failed;
+    size_t i;
     uint64_t index = 0;
 
     /* Sortlist is in input order, so each file owns one contiguous range. */
@@ -2228,44 +2420,23 @@ static void many_write(struct ManyFiles *set, uint64_t lines, int jobs) {
     }
     many_cleanup_begin(set,jobs);
     if (!ManyStageAll) {
-        failed = many_pool(set,jobs,"Writing  ",many_overwrite_file,MANY_WRITE_BUFFER);
-        if (failed != SIZE_MAX)
-            many_overwrite_failed(set,failed);
-        Write_global = 0;
-        for (i=0; i<set->count; i++)
-            Write_global += set->files[i].lines_kept;
+        many_pool(set,jobs,"Writing  ",many_overwrite_recover,MANY_WRITE_BUFFER);
         goto finished;
     }
-    failed = many_pool(set,jobs,"Writing  ",many_stage_file,MANY_WRITE_BUFFER);
-    if (failed != SIZE_MAX) {
-        fprintf(stderr,"Cannot stage many-to-many output for \"%s\": %s; no files rewritten\n",
-                set->files[failed].path,strerror(errno));
-        many_discard_outputs(set);
-        fatal_exit();
-    }
-    Write_global = 0;
-    for (i=0; i<set->count; i++)
-        Write_global += set->files[i].lines_kept;
+    many_pool(set,jobs,"Writing  ",many_stage_file,MANY_WRITE_BUFFER);
     /* Stage every result before replacing any input. */
-    failed = many_pool(set,jobs,"Verifying",many_verify_file,0);
-    if (failed != SIZE_MAX) {
-        fprintf(stderr,"Input changed before replacement: \"%s\"; no files rewritten\n",set->files[failed].path);
-        many_discard_outputs(set);
-        fatal_exit();
-    }
-    failed = many_pool(set,jobs,"Replacing",many_replace_file,0);
-    if (failed != SIZE_MAX) {
-        size_t done = 0;
-        for (i=0; i<set->count; i++)
-            done += set->files[i].replaced;
-        fprintf(stderr,"Cannot replace \"%s\"; %zu files already rewritten.\n"
-                       "Remaining results are saved for recovery:\n",set->files[failed].path,done);
-        for (i=0; i<set->count; i++)
-            if (set->files[i].temporary && !set->files[i].replaced)
-                fprintf(stderr,"  %s\n",set->files[i].temporary);
-        fatal_exit();
-    }
+    many_pool(set,jobs,"Verifying",many_verify_file,0);
+    many_pool(set,jobs,"Replacing",many_replace_file,0);
 finished:
+    Write_global = 0;
+    for (i=0; i<set->count; i++) {
+        if (set->files[i].failed) {
+            set->files[i].lines_kept = set->files[i].lines_in;
+            set->files[i].bytes_out = (uint64_t)set->files[i].original.st_size;
+        }
+        Write_global += set->files[i].lines_kept;
+    }
+    many_discard_outputs(set);
     many_cleanup_end();
     many_free_temporaries(set);
     many_report(set);

@@ -28,6 +28,20 @@ See [What's new in this fork](#whats-new-in-this-fork) for the full list of chan
 
 ## What's new in this fork
 
+### 1.89-shooter.13
+
+- Many-to-many runs continue after individual file/directory errors, including
+  access failures, failed reads, staging failures and failed replacements.
+  Failures are printed immediately and saved to `rling-errors-<pid>.log` in
+  the working directory. The run finishes with a summary and exit status 3
+  when errors occurred, rather than abandoning all remaining files.
+- Long filenames use a short staging filename in the same directory, avoiding
+  the component-length limit caused by appending a suffix to the original.
+- Partially read failed inputs are excluded from deduplication, so they cannot
+  cause valid copies in other files to be removed. Failed staged outputs leave
+  originals untouched. A failed direct in-place write saves the complete
+  intended result to a separate recovery file before continuing.
+
 ### 1.89-shooter.12
 
 - Disk-backed many-to-many (`-f`) estimates the partition temp size and reserves
@@ -413,6 +427,29 @@ results. Files that lose no lines are left untouched. `-t` independently control
 single-input commands retain their existing behavior, including compressed input
 support.
 
+#### File errors
+
+Individual file/directory failures are reported and skipped without stopping
+the other files. At the end, exit status **3** means the run completed with
+errors (taking precedence over status 2 for compressed files). Details are
+printed immediately and flushed to `rling-errors-<pid>.log` in the working
+directory, if that log can be created. Failed reads do not contribute records
+to deduplication. Failed staging or replacement leaves that original untouched;
+the failed temporary result is discarded. Files that failed are not reported
+as successfully deduplicated.
+
+The default direct-write mode cannot undo a write that has already started.
+If a write fails, rling saves its complete intended result as
+`rling-recovery-<pid>-<n>.txt` in `-T` (falling back to the working directory)
+and reports that path in the error log. Recover that result manually; the
+original may be partly written. Use `--stage-all` or `-f` to avoid writing
+directly into originals.
+
+Global failures still stop safely where possible: for example, exhausted
+memory, unreadable/corrupt shared temp indexes, or inability to save recovery
+data. Continuing after those failures could silently remove valid data. Do
+not modify, move or delete inputs while a run is processing them.
+
 #### Rewriting modes (`--stage-all` and `--write-through`)
 
 * **Default (one `Writing` phase), like upstream rling's output.** Each of the
@@ -422,14 +459,15 @@ support.
   writes its kept lines straight from memory over the start of the file, cuts
   off the rest, and restores its modification time. There is no temporary
   file and no rename, the file keeps its identity, creation time and
-  permissions, and no extra disk space is needed. Files that lose no lines are
+  permissions, and no extra disk space is normally needed. A failed write may
+  need recovery-file space as described above. Files that lose no lines are
   not opened at all.
 * **`--stage-all` (`Writing`, `Verifying`, `Replacing`).** Every result is
   first written to a temporary file beside its original, then every original
   is checked for outside changes, and only then is each temporary file
-  atomically renamed over its original. A write error (for example a full
-  disk) or an input changed by another program therefore stops the run with
-  **no** file changed, and no file is ever partly written. It needs free space
+  atomically renamed over its original. A per-file write or verification error
+  skips that file, leaving its original untouched, while successful results
+  are still replaced. No original is partly written. It needs free space
   for the whole unique output and is slower.
 
 **If a run stops partway** (error, Ctrl+C, crash), files already written are
@@ -462,7 +500,8 @@ of individual filenames.
 
 With `--stage-all` and with `-f`, each rewritten file is first staged beside its
 original as `<file>.rling-<pid>-<n>.tmp` (`<pid>` is rling's process ID) and
-then atomically renamed over it. The default in-memory mode writes files
+then atomically renamed over it. Long basenames instead use
+`.rling-stage-<pid>-<serial>-<n>.tmp` in the same directory. The default in-memory mode writes files
 directly and creates no such files.
 
 * **Ctrl+C, Ctrl+Break, closing the console window, SIGTERM or SIGHUP**: rling
@@ -483,6 +522,8 @@ directly and creates no such files.
   This check happens before `-e` filtering, so `-e txt` still removes
   `a.txt.rling-1234-0.tmp`. Leftovers are only met when the operand is a folder
   or a pattern that matches them (`dir` and `dir\*` do; `dir\*.txt` does not).
+  Compact `.rling-stage-...tmp` leftovers are skipped and left for manual
+  recovery, because their original filenames cannot be inferred safely.
   Leftovers belonging to a running rling are left alone, and every other file,
   including any other `.tmp` file, is processed as an ordinary input. The
   summary shows the counts:
